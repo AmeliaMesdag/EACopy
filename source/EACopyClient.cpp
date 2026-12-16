@@ -14,8 +14,10 @@
 #include <mbctype.h>
 #else
 #include <sys/types.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #endif
 #if defined(EACOPY_ALLOW_RSYNC)
@@ -32,23 +34,18 @@
 
 #if defined(_WIN32)
 #else
+// The server protocol sends wchar_t strings as raw UTF-16 which is not compatible with the 32-bit wchar_t used here,
+// so talking to EACopyService is only supported on Windows. These are only here to keep the network code compiling.
 #define TIMEVAL timeval
 namespace eacopy {
-bool PathMatchSpecW(const wchar_t* file, const wchar_t* spec)
-{
-	if (wcscmp(spec, "*.*") == 0)
-		return true;
-	EACOPY_NOT_IMPLEMENTED
-	return false;
-}
-enum : int { FindExSearchNameMatch, FindExInfoStandard };
-bool RemoveDirectoryW(const wchar_t* dir);
 #define WSAHOST_NOT_FOUND                11001L
 #define WSA_FLAG_OVERLAPPED           0x01
-SOCKET WSASocketW(int af, int type, int protocol, void* lpProtocolInfo, int g, int dwFlags) { EACOPY_NOT_IMPLEMENTED return 0; }
+SOCKET WSASocketW(int af, int type, int protocol, void* lpProtocolInfo, int g, int dwFlags) { return SOCKET(socket(af, type, protocol)); }
 #define WSAEWOULDBLOCK                   10035L
 #define GUID Guid
-void StringFromGUID2(Guid rguid, wchar_t* lpsz, int cchMax) { EACOPY_NOT_IMPLEMENTED }
+#define S_OK 0
+int CoCreateGuid(Guid* guid) { return -1; }
+void StringFromGUID2(Guid rguid, wchar_t* lpsz, int cchMax) { *lpsz = 0; }
 #define SD_SEND         0x01
 }
 #endif
@@ -333,6 +330,11 @@ Client::reportServerStatus(Log& log)
 	resetWorkState(log);
 
 	LogContext logContext(log);
+
+	#if !defined(_WIN32)
+	logErrorf(L"Using EACopyService is only supported on Windows");
+	return -1;
+	#endif
 
 	bool failedToConnect = false;
 	ClientStats stats;
@@ -737,6 +739,16 @@ Client::connectToServer(const wchar_t* networkPath, uint connectionIndex, Connec
 	if (m_settings.useServer == UseServer_Disabled || failedToConnect)
 		return true;
 
+	#if !defined(_WIN32)
+	failedToConnect = true;
+	if (m_settings.useServer == UseServer_Required)
+	{
+		logErrorf(L"Using EACopyService is only supported on Windows");
+		return false;
+	}
+	return true;
+	#endif
+
 	// Set temporary log context to swallow potential errors when trying to connect
 	LogContext logContext(*m_log);
 
@@ -892,7 +904,7 @@ Client::handleFile(LogContext& logContext, Connection* destConnection, const WSt
 
 	// Check if file should be excluded because of wild cards
 	for (auto& excludeWildcard : m_settings.excludeWildcards)
-		if (PathMatchSpecW(destFullPath.c_str(), excludeWildcard.c_str()))
+		if (pathMatchSpec(destFullPath.c_str(), excludeWildcard.c_str()))
 			return true;
 
 	// This is the path of the dest file relative root directory
@@ -957,10 +969,10 @@ bool
 Client::handleMissingFile(const wchar_t* fileName)
 	{
 	for (auto& optionalWildcard : m_settings.optionalWildcards)
-		if (PathMatchSpecW(fileName, optionalWildcard.c_str()))
+		if (pathMatchSpec(fileName, optionalWildcard.c_str()))
 			return true;
 	for (auto& excludeWildcard : m_settings.excludeWildcards)
-		if (PathMatchSpecW(fileName, excludeWildcard.c_str()))
+		if (pathMatchSpec(fileName, excludeWildcard.c_str()))
 			return true;
 	ScopedCriticalSection cs(m_handledFilesCs);
 	if (m_handledFiles.find(fileName) != m_handledFiles.end())
@@ -1168,7 +1180,7 @@ Client::traverseFilesInDirectory(LogContext& logContext, Connection* sourceConne
 						continue;
 
 					wchar_t* fileName = getFileName(fd);
-					if (PathMatchSpecW(fileName, wildcard.c_str()))
+					if (pathMatchSpec(fileName, wildcard.c_str()))
 						if (!handleFile(logContext, destConnection, sourcePath, destPath, getFileName(fd), fileInfo, fileAttr, stats))
 							return false;
 				}
@@ -1422,7 +1434,7 @@ Client::excludeFilesFromFile(LogContext& logContext, ClientStats& stats, const W
 			logErrorf(L"Wildcards not supported in exclude list file %ls", fileName.c_str());
 			return false;
 		}
-		m_handledFiles.insert(WString(str, str + strlen(str))); // Does not need to be protected, happens before parallel
+		m_handledFiles.insert(toWString(str)); // Does not need to be protected, happens before parallel
 		return true;
 	};
 
@@ -1454,7 +1466,7 @@ Client::gatherFilesOrWildcardsFromFile(LogContext& logContext, ClientStats& stat
 		WString temp[64];
 		for (int i=0; i!=argc; ++i)
 		{
-			temp[i] = WString(argv_[i], argv_[i] + strlen(argv_[i]));
+			temp[i] = toWString(argv_[i]);
 			argv[i] = const_cast<wchar_t*>(temp[i].c_str());
 		}
 
@@ -1507,7 +1519,7 @@ Client::gatherFilesOrWildcardsFromFile(LogContext& logContext, ClientStats& stat
 		// Check if absolute path
 		if (isAbsolutePath(wpath.c_str()))
 		{
-			if (_wcsnicmp(wpath.c_str(), sourcePath.c_str(), sourcePath.size()) == 0)
+			if (pathStartsWith(wpath.c_str(), sourcePath.c_str(), sourcePath.size()))
 			{
 				wpath = wpath.c_str() + sourcePath.size();
 			}
@@ -1538,7 +1550,7 @@ Client::processQueuedWildcardFileEntries(LogContext& logContext, ClientStats& st
 	for (auto& pe : findFileCache)
 	{
 		Vector<NameAndFileInfo> nafvec;
-		std::map<const wchar_t*, const NameAndFileInfo*, NoCaseWStringLess> lookup;
+		std::map<const wchar_t*, const NameAndFileInfo*, PathLess> lookup;
 		WString pathPath(rootSourcePath + pe.first);
 		if (!findFilesInDirectory(nafvec, logContext, m_sourceConnection, m_copyContext, pathPath, stats))
 			return false;
@@ -1707,7 +1719,7 @@ Client::getRelativeSourceFile(const WString& sourcePath) const
 {
 	const wchar_t* logStr = sourcePath.c_str();
 	const WString& baseDir = m_settings.sourceDirectory;
-	if (_wcsnicmp(logStr, baseDir.c_str(), baseDir.size()) == 0)
+	if (pathStartsWith(logStr, baseDir.c_str(), baseDir.size()))
 		logStr += baseDir.size();
 	return logStr;
 }
@@ -2018,7 +2030,7 @@ Client::isIgnoredDirectory(const wchar_t *directory)
 {
 	// Check if dir should be excluded because of wild cards
 	for (auto& excludeWildcard : m_settings.excludeWildcardDirectories)
-		if (PathMatchSpecW(directory, excludeWildcard.c_str()))
+		if (pathMatchSpec(directory, excludeWildcard.c_str()))
 			return true;
 	return false;
 }
@@ -2321,6 +2333,7 @@ Client::Connection::sendReadFileCommand(const wchar_t* src, const wchar_t* dst, 
 		Hash hash;
 		// Test file exists before actually calculating hash or we will crash the program and leave the server hanging waiting for the hash input.
 		// If file doesn't exist, we will just return empty hash info and the server will test for invalid hash.
+		#if defined(_WIN32)
 		FILE *file;
 		if (_wfopen_s(&file, fullDest.c_str(), L"r") == 0)
 		{
@@ -2331,6 +2344,12 @@ Client::Connection::sendReadFileCommand(const wchar_t* src, const wchar_t* dst, 
 					return ReadFileResult_Error;
 			}
 		}
+		#else
+		FileInfo destInfo;
+		if (getFileInfo(destInfo, fullDest.c_str(), m_stats.ioStats))
+			if (!getFileHash(hash, fullDest.c_str(), copyContext, m_stats.ioStats, m_hashContext, m_stats.hashTime))
+				return ReadFileResult_Error;
+		#endif
 		if (!sendData(m_socket, &hash, sizeof(hash)))
 			return ReadFileResult_Error;
 		if (!receiveData(m_socket, &readResponse, sizeof(readResponse)))

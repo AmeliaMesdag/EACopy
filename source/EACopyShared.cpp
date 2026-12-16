@@ -16,17 +16,18 @@
 #else
 #include <algorithm>
 #include <dirent.h>
-#include <fcntl.h>   // open
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
-#include <locale>
-#include <stdarg.h>
-#include <string.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <unistd.h>
-#include <utime.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
 #endif
 
 //#define EACOPY_USE_OUTPUTDEBUGSTRING
@@ -37,58 +38,357 @@
 
 #if defined(_WIN32)
 #else
+#if defined(__APPLE__)
+#define EACOPY_STAT_MTIME(st) (st).st_mtimespec
+#else
+#define EACOPY_STAT_MTIME(st) (st).st_mtim
+#endif
+
 namespace eacopy {
+
 void Sleep(uint milliseconds)
 {
-    struct timespec ts;
-    ts.tv_sec = milliseconds / 1000;
-    ts.tv_nsec = (milliseconds % 1000) * 1000000;
-    int res;
-    do { res = nanosleep(&ts, &ts); } while (res && errno == EINTR);
+	struct timespec ts;
+	ts.tv_sec = milliseconds / 1000;
+	ts.tv_nsec = (milliseconds % 1000) * 1000000;
+	int res;
+	do { res = nanosleep(&ts, &ts); } while (res && errno == EINTR);
 }
+
 thread_local uint t_lastError;
 uint GetLastError() { return t_lastError; }
-String toLinuxPath(const wchar_t* path)
+void SetLastError(uint error) { t_lastError = error; }
+
+void setLastErrorFromErrno(int err)
+{
+	uint error;
+	switch (err)
+	{
+	case 0:				error = 0; break;
+	case ENOENT:		error = ERROR_FILE_NOT_FOUND; break;
+	case ENOTDIR:		error = ERROR_PATH_NOT_FOUND; break;
+	case EACCES:
+	case EPERM:			error = ERROR_ACCESS_DENIED; break;
+	case EEXIST:		error = ERROR_ALREADY_EXISTS; break;
+	case ENOTEMPTY:		error = ERROR_DIR_NOT_EMPTY; break;
+	case EBUSY:
+	case ETXTBSY:		error = ERROR_SHARING_VIOLATION; break;
+	case ENOSPC:		error = ERROR_DISK_FULL; break;
+	case EXDEV:			error = ERROR_NOT_SAME_DEVICE; break;
+	case ENAMETOOLONG:	error = ERROR_FILENAME_EXCED_RANGE; break;
+	case EINVAL:		error = ERROR_INVALID_PARAMETER; break;
+	case EBADF:			error = ERROR_INVALID_HANDLE; break;
+	default:			error = ErrorFromErrnoFlag | uint(err); break;
+	}
+	t_lastError = error;
+}
+
+int errorToErrno(uint error)
+{
+	if (error & ErrorFromErrnoFlag)
+		return int(error & ~uint(ErrorFromErrnoFlag));
+	switch (error)
+	{
+	case ERROR_FILE_NOT_FOUND:
+	case ERROR_PATH_NOT_FOUND:			return ENOENT;
+	case ERROR_ACCESS_DENIED:			return EACCES;
+	case ERROR_FILE_EXISTS:
+	case ERROR_ALREADY_EXISTS:			return EEXIST;
+	case ERROR_DIR_NOT_EMPTY:			return ENOTEMPTY;
+	case ERROR_SHARING_VIOLATION:		return EBUSY;
+	case ERROR_DISK_FULL:				return ENOSPC;
+	case ERROR_NOT_SAME_DEVICE:			return EXDEV;
+	case ERROR_FILENAME_EXCED_RANGE:	return ENAMETOOLONG;
+	case ERROR_INVALID_PARAMETER:		return EINVAL;
+	case ERROR_INVALID_HANDLE:			return EBADF;
+	default:							return 0;
+	}
+}
+
+// Internally all paths use backslash as separator (just like on Windows). Convert to a native path right before calling the OS
+String toNativePath(const wchar_t* path)
 {
 	String str = toString(path);
 	std::replace(str.begin(), str.end(), '\\', '/');
-	return std::move(str);
+	while (str.size() > 1 && str.back() == '/') // Trailing slash would make lstat follow symlinks
+		str.pop_back();
+	return str;
 }
+
+FileTime toFileTime(const struct timespec& ts)
+{
+	// FILETIME is 100-nanosecond intervals since January 1, 1601 (UTC)
+	u64 t = u64(s64(ts.tv_sec) + 11644473600ll) * 10000000ull + u64(ts.tv_nsec) / 100;
+	return { uint(t), uint(t >> 32) };
+}
+
+struct timespec toTimespec(FileTime ft)
+{
+	s64 t = s64((u64(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) - 116444736000000000ll;
+	s64 sec = t / 10000000;
+	s64 rem = t % 10000000;
+	if (rem < 0) { rem += 10000000; --sec; }
+	struct timespec ts;
+	ts.tv_sec = time_t(sec);
+	ts.tv_nsec = long(rem * 100);
+	return ts;
+}
+
+bool isHiddenName(const char* name)
+{
+	return name[0] == '.' && !(name[1] == 0 || (name[1] == '.' && name[2] == 0));
+}
+
+// Fills in FileInfo and returns Windows style attributes. Returns 0 and sets last error on failure.
+// Symlinks are reported with FILE_ATTRIBUTE_REPARSE_POINT (just like on Windows) so callers can avoid recursing in to them.
+// Symlinks to files report the size and time of the target since that is what will be copied.
+uint getFileInfoNative(FileInfo& outInfo, const char* path, const char* name)
+{
+	outInfo = FileInfo();
+	struct stat st;
+	if (lstat(path, &st) != 0)
+	{
+		setLastErrorFromErrno(errno);
+		return 0;
+	}
+
+	uint attr = 0;
+	if (S_ISLNK(st.st_mode))
+	{
+		attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+		struct stat target;
+		if (stat(path, &target) == 0)
+		{
+			if (S_ISDIR(target.st_mode))
+				attr |= FILE_ATTRIBUTE_DIRECTORY;
+			else
+				st = target;
+		}
+	}
+
+	if (S_ISDIR(st.st_mode))
+		attr |= FILE_ATTRIBUTE_DIRECTORY;
+	else if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
+	{
+		// Fifos, sockets and devices can't be copied (opening a fifo would even block). Treat them as non-existing
+		SetLastError(ERROR_FILE_NOT_FOUND);
+		return 0;
+	}
+
+	if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
+	{
+		if ((st.st_mode & S_IWUSR) == 0)
+			attr |= FILE_ATTRIBUTE_READONLY;
+		outInfo.fileSize = u64(st.st_size);
+	}
+
+	if (isHiddenName(name))
+		attr |= FILE_ATTRIBUTE_HIDDEN;
+	#if defined(__APPLE__)
+	if (st.st_flags & UF_HIDDEN)
+		attr |= FILE_ATTRIBUTE_HIDDEN;
+	#endif
+
+	outInfo.lastWriteTime = toFileTime(EACOPY_STAT_MTIME(st));
+
+	if (attr == 0)
+		attr = FILE_ATTRIBUTE_NORMAL;
+	return attr;
+}
+
+const char* getNativeFileName(const String& path)
+{
+	size_t lastSlash = path.find_last_of('/');
+	return path.c_str() + (lastSlash == String::npos ? 0 : lastSlash + 1);
+}
+
 int CreateDirectoryW(const wchar_t* path, void* lpSecurityAttributes)
 {
-	String str = toLinuxPath(path);
-	if (str[str.size()-1] == '/')
-		str.resize(str.size()-1);
+	String str = toNativePath(path);
 	if (mkdir(str.c_str(), 0777) == 0)
 		return 1;
-	if (errno == EEXIST)
-	{
-		t_lastError = ERROR_ALREADY_EXISTS;
-		return 0;
-	}
-	if (errno == ENOENT)
-	{
-		t_lastError = ERROR_PATH_NOT_FOUND;
-		return 0;
-	}
-	EACOPY_NOT_IMPLEMENTED 	// TODO: Set error code
+	setLastErrorFromErrno(errno);
 	return 0;
 }
-bool RemoveDirectoryW(const wchar_t* lpPathName)
+
+bool RemoveDirectoryW(const wchar_t* path)
 {
-	String file = toLinuxPath(lpPathName);
-	if (remove(file.c_str()) == 0)
+	String str = toNativePath(path);
+	struct stat st;
+	if (lstat(str.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
+	{
+		// Removing a symlink to a directory must remove the link, not the directory it points to
+		if (unlink(str.c_str()) == 0)
+			return true;
+	}
+	else if (rmdir(str.c_str()) == 0)
 		return true;
-	EACOPY_NOT_IMPLEMENTED
+	setLastErrorFromErrno(errno);
 	return false;
 }
-struct FindFileDataLinux
+
+bool setNativeHiddenFlag(const String& path, bool hidden)
 {
-	dirent* entry;
-	wchar_t name[128];
-	char path[1024];
-};
+	#if defined(__APPLE__)
+	struct stat st;
+	if (lstat(path.c_str(), &st) != 0)
+	{
+		setLastErrorFromErrno(errno);
+		return false;
+	}
+	uint flags = hidden ? (st.st_flags | UF_HIDDEN) : (st.st_flags & ~UF_HIDDEN);
+	if (flags == st.st_flags || lchflags(path.c_str(), flags) == 0)
+		return true;
+	setLastErrorFromErrno(errno);
+	return false;
+	#else
+	// No hidden flag on Linux, files are hidden by having a name starting with '.'
+	return !hidden || isHiddenName(getNativeFileName(path));
+	#endif
 }
+
+bool setFileWritableNative(const String& path, bool writable)
+{
+	struct stat st;
+	if (stat(path.c_str(), &st) != 0)
+	{
+		if (errno == ENOENT)
+			return true; // File doesn't exist. Same behavior as windows version
+		setLastErrorFromErrno(errno);
+		return false;
+	}
+	mode_t mode = st.st_mode & 07777;
+	mode_t newMode = writable ? (mode | S_IWUSR) : (mode & ~(S_IWUSR | S_IWGRP | S_IWOTH));
+	if (newMode == mode || chmod(path.c_str(), newMode) == 0)
+		return true;
+	setLastErrorFromErrno(errno);
+	return false;
+}
+
+// Only readonly and hidden have a meaning outside Windows. Directory attributes are ignored, a readonly directory
+// on Windows still allows creating files inside it which is not the case for a directory without write permission.
+int SetFileAttributesW(const wchar_t* path, uint attributes)
+{
+	String str = toNativePath(path);
+	struct stat st;
+	if (lstat(str.c_str(), &st) != 0)
+	{
+		setLastErrorFromErrno(errno);
+		return 0;
+	}
+	if (S_ISDIR(st.st_mode))
+		return 1;
+	if (!setFileWritableNative(str, (attributes & FILE_ATTRIBUTE_READONLY) == 0))
+		return 0;
+	if ((attributes & FILE_ATTRIBUTE_HIDDEN) && !setNativeHiddenFlag(str, true))
+		return 0;
+	return 1;
+}
+
+int fileDescriptor(FileHandle handle)
+{
+	return (int)(uintptr_t)handle;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// MD5 (RFC 1321). Must produce exactly the same hash as the Windows CryptoAPI version since hashes are shared with the server
+
+struct Md5Context
+{
+	uint32_t state[4] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
+	u64 byteCount = 0;
+	u8 buffer[64];
+};
+
+inline uint32_t md5Rotl(uint32_t x, int c) { return (x << c) | (x >> (32 - c)); }
+
+void md5Transform(uint32_t state[4], const u8 block[64])
+{
+	static const uint32_t K[64] = {
+		0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+		0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+		0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+		0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+		0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+		0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+		0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+		0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+	static const int R[64] = {
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21 };
+
+	uint32_t m[16];
+	for (int i = 0; i != 16; ++i)
+		m[i] = uint32_t(block[i*4]) | (uint32_t(block[i*4+1]) << 8) | (uint32_t(block[i*4+2]) << 16) | (uint32_t(block[i*4+3]) << 24);
+
+	uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+	for (int i = 0; i != 64; ++i)
+	{
+		uint32_t f;
+		int g;
+		if (i < 16)			{ f = (b & c) | (~b & d);	g = i; }
+		else if (i < 32)	{ f = (d & b) | (~d & c);	g = (5*i + 1) % 16; }
+		else if (i < 48)	{ f = b ^ c ^ d;			g = (3*i + 5) % 16; }
+		else				{ f = c ^ (b | ~d);			g = (7*i) % 16; }
+		uint32_t temp = d;
+		d = c;
+		c = b;
+		b = b + md5Rotl(a + f + K[i] + m[g], R[i]);
+		a = temp;
+	}
+	state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+}
+
+void md5Update(Md5Context& ctx, const u8* data, u64 size)
+{
+	uint used = uint(ctx.byteCount % 64);
+	ctx.byteCount += size;
+	if (used)
+	{
+		uint toCopy = uint(min(u64(64 - used), size));
+		memcpy(ctx.buffer + used, data, toCopy);
+		data += toCopy;
+		size -= toCopy;
+		if (used + toCopy < 64)
+			return;
+		md5Transform(ctx.state, ctx.buffer);
+	}
+	for (; size >= 64; data += 64, size -= 64)
+		md5Transform(ctx.state, data);
+	memcpy(ctx.buffer, data, size_t(size));
+}
+
+void md5Final(Md5Context& ctx, u8 digest[16])
+{
+	u64 bitCount = ctx.byteCount * 8;
+	u8 padding[72] = { 0x80 };
+	uint used = uint(ctx.byteCount % 64);
+	uint padLen = used < 56 ? 56 - used : 120 - used;
+	for (int i = 0; i != 8; ++i)
+		padding[padLen + i] = u8(bitCount >> (i*8));
+	md5Update(ctx, padding, padLen + 8);
+	for (int i = 0; i != 4; ++i)
+		for (int j = 0; j != 4; ++j)
+			digest[i*4 + j] = u8(ctx.state[i] >> (j*8));
+}
+
+struct FindFileDataPosix
+{
+	uint attributes;
+	FileInfo info;
+	wchar_t name[1024];
+};
+
+struct FindFileHandlePosix
+{
+	DIR* dir = nullptr;	// null when search string had no wildcards and matched a single file
+	String dirPath;		// Native path ending with '/'
+	WString pattern;
+};
+
+} // namespace eacopy
 #endif
 
 namespace eacopy
@@ -117,7 +417,11 @@ CriticalSection::CriticalSection()
 	InitializeCriticalSectionAndSpinCount((CRITICAL_SECTION*)&data, 0x00000400);
 	#else
 	static_assert(sizeof(pthread_mutex_t) <= sizeof(data), "Need to change size of data to match pthread_mutex_t");
-	new (data) pthread_mutex_t(PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP);
+	pthread_mutexattr_t attr;
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE); // Same semantics as CRITICAL_SECTION
+	pthread_mutex_init((pthread_mutex_t*)&data, &attr);
+	pthread_mutexattr_destroy(&attr);
 	#endif
 }
 
@@ -126,7 +430,7 @@ CriticalSection::~CriticalSection()
 	#if defined(_WIN32)
 	DeleteCriticalSection((CRITICAL_SECTION*)&data);
 	#else
-	((pthread_mutex_t*)&data)->~pthread_mutex_t();
+	pthread_mutex_destroy((pthread_mutex_t*)&data);
 	#endif
 }
 
@@ -152,12 +456,24 @@ CriticalSection::leave()
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if !defined(_WIN32)
+struct EventPosix
+{
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	bool isSet = false;
+};
+#endif
+
 Event::Event()
 {
 	#if defined(_WIN32)
 	ev = CreateEvent(nullptr, true, false, nullptr);
 	#else
-	ev = nullptr;
+	auto e = new EventPosix();
+	pthread_mutex_init(&e->mutex, nullptr);
+	pthread_cond_init(&e->cond, nullptr);
+	ev = e;
 	#endif
 }
 
@@ -166,6 +482,10 @@ Event::~Event()
 	#if defined(_WIN32)
 	CloseHandle(ev);
 	#else
+	auto e = (EventPosix*)ev;
+	pthread_cond_destroy(&e->cond);
+	pthread_mutex_destroy(&e->mutex);
+	delete e;
 	#endif
 }
 
@@ -175,8 +495,11 @@ Event::set()
 	#if defined(_WIN32)
 	SetEvent(ev);
 	#else
-	ScopedCriticalSection c(cs);
-	ev = (void*)(uintptr_t)1;
+	auto e = (EventPosix*)ev;
+	pthread_mutex_lock(&e->mutex);
+	e->isSet = true;
+	pthread_cond_broadcast(&e->cond);
+	pthread_mutex_unlock(&e->mutex);
 	#endif
 }
 
@@ -186,8 +509,10 @@ Event::reset()
 	#if defined(_WIN32)
 	ResetEvent(ev);
 	#else
-	ScopedCriticalSection c(cs);
-	ev = nullptr;
+	auto e = (EventPosix*)ev;
+	pthread_mutex_lock(&e->mutex);
+	e->isSet = false;
+	pthread_mutex_unlock(&e->mutex);
 	#endif
 }
 
@@ -197,27 +522,35 @@ Event::isSet(uint timeOutMs)
 	#if defined(_WIN32)
 	return WaitForSingleObject(ev, timeOutMs) == WAIT_OBJECT_0;
 	#else
-	if (timeOutMs == 0)
+	// Manual-reset event, same as the windows version
+	auto e = (EventPosix*)ev;
+	pthread_mutex_lock(&e->mutex);
+	if (!e->isSet && timeOutMs != 0)
 	{
-		uintptr_t v;
-		cs.scoped([&]() { v = (uintptr_t)ev; });
-		return v == 1;
+		if (timeOutMs == 0xFFFFFFFF)
+		{
+			while (!e->isSet)
+				pthread_cond_wait(&e->cond, &e->mutex);
+		}
+		else
+		{
+			struct timespec deadline;
+			clock_gettime(CLOCK_REALTIME, &deadline);
+			deadline.tv_sec += timeOutMs / 1000;
+			deadline.tv_nsec += long(timeOutMs % 1000) * 1000000;
+			if (deadline.tv_nsec >= 1000000000)
+			{
+				deadline.tv_nsec -= 1000000000;
+				++deadline.tv_sec;
+			}
+			while (!e->isSet)
+				if (pthread_cond_timedwait(&e->cond, &e->mutex, &deadline) == ETIMEDOUT)
+					break;
+		}
 	}
-
-	u64 startMs = getTimeMs();
-	u64 lastMs = startMs;
-	while (true)
-	{
-		uintptr_t v;
-		cs.scoped([&]() { v = (uintptr_t)ev; });
-		if (v)
-			return true;
-		if (lastMs - startMs >= timeOutMs)
-			break;
-		Sleep(1);
-		lastMs = getTimeMs();
-	}
-	return false;
+	bool res = e->isSet;
+	pthread_mutex_unlock(&e->mutex);
+	return res;
 	#endif
 }
 
@@ -256,10 +589,19 @@ Thread::start(Function<int()>&& f)
 	handle = CreateThread(NULL, 0, [](LPVOID p) -> uint { return ((Thread*)p)->func(); }, this, 0, NULL);
 	#else
 	static_assert(sizeof(pthread_t) <= sizeof(handle), "");
-	auto& tid = *(pthread_t*)&handle;
-	int err = pthread_create(&tid, NULL, [](void* p) -> void* { int res = ((Thread*)p)->func(); return (void*)(uintptr_t)res; }, this);
-    if (err != 0)
-        logErrorf(L"can't create thread :[%hs]", strerror(err));
+	pthread_t tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 8 * 1024 * 1024); // Default on macOS is only 512kb and the code has quite large stack buffers
+	int err = pthread_create(&tid, &attr, [](void* p) -> void* { int res = ((Thread*)p)->func(); return (void*)(uintptr_t)(uint)res; }, this);
+	pthread_attr_destroy(&attr);
+	if (err != 0)
+	{
+		handle = nullptr;
+		logErrorf(L"Failed to create thread: %ls", toWString(strerror(err)).c_str());
+		return;
+	}
+	*(pthread_t*)&handle = tid;
 	#endif
 }
 
@@ -316,6 +658,21 @@ LogContext::~LogContext()
 
 CriticalSection g_logCs;
 
+void writeToStdout(const wchar_t* str)
+{
+	#if defined(_WIN32)
+	fputws(str, stdout);
+	#else
+	fputs(toString(str).c_str(), stdout); // Write UTF-8 ourselves so output doesn't depend on the C locale
+	#endif
+}
+
+#if defined(_WIN32)
+constexpr char LogFileLineEnd[] = "\r\n";
+#else
+constexpr char LogFileLineEnd[] = "\n";
+#endif
+
 void Log::writeEntry(bool isDebuggerPresent, const LogEntry& entry)
 {
 	#if defined(EACOPY_USE_OUTPUTDEBUGSTRING)
@@ -329,14 +686,14 @@ void Log::writeEntry(bool isDebuggerPresent, const LogEntry& entry)
 		IOStats ioStats;
 		writeFile(m_logFileName.c_str(), m_logFile, temp.c_str(), temp.size(), ioStats);
 		if (entry.linefeed)
-			writeFile(m_logFileName.c_str(), m_logFile, "\r\n", 2, ioStats);
+			writeFile(m_logFileName.c_str(), m_logFile, LogFileLineEnd, sizeof(LogFileLineEnd) - 1, ioStats);
 	}
 	else
 	{
 		ScopedCriticalSection cs(g_logCs);
-		fputws(entry.str.c_str(), stdout);
+		writeToStdout(entry.str.c_str());
 		if (entry.linefeed)
-			fputws(L"\n", stdout);
+			writeToStdout(L"\n");
 	}
 
 	if (entry.isError && m_cacheRecentErrors)
@@ -370,7 +727,7 @@ uint Log::processLogQueue(bool isDebuggerPresent)
 		#if defined(_WIN32)
 		FlushFileBuffers(m_logFile);
 		#else
-		fsync((int)(uintptr_t)m_logFile);
+		fsync(fileDescriptor(m_logFile));
 		#endif
 	}
 	else
@@ -385,7 +742,7 @@ uint Log::logQueueThread()
 
 	IOStats ioStats;
 	if (!m_logFileName.empty())
-		openFileWrite(m_logFileName.c_str(), m_logFile, ioStats, true, (OVERLAPPED *)nullptr, false, true, true);
+		openFileWrite(m_logFileName.c_str(), m_logFile, ioStats, true, (_OVERLAPPED*)nullptr, false, true, true);
 
 	while (m_logThreadActive)
 		if (!processLogQueue(isDebuggerPresent))
@@ -455,9 +812,9 @@ void logInternal(const wchar_t* buffer, bool flush, bool linefeed, bool isError)
 	{
 		ScopedCriticalSection cs(g_logCs);
 		if (buffer != nullptr)
-			fputws(buffer, stdout);
+			writeToStdout(buffer);
 		if (linefeed)
-			fputws(L"\n", stdout);
+			writeToStdout(L"\n");
 
 		if (flush)
 			fflush(stdout);
@@ -564,7 +921,7 @@ const wchar_t* getPadding(const wchar_t* name)
 	return L"                     " + wcslen(name);
 }
 
-void addCount(wchar_t* buf, uint offset, uint count)
+void addCount(wchar_t* buf, uint bufCapacity, uint offset, uint count)
 {
 	if (count)
 	{
@@ -572,7 +929,7 @@ void addCount(wchar_t* buf, uint offset, uint count)
 		itow(count, countBuf, eacopy_sizeof_array(countBuf));
 		uint len = wcslen(countBuf);
 
-		swprintf(buf + offset, L" (%u)%ls", count, L"      " + len);
+		swprintf(buf + offset, bufCapacity - offset, L" (%u)%ls", count, L"      " + len);
 	}
 	else
 		wcscat(buf + offset, L"         ");
@@ -583,8 +940,8 @@ void populateStatsTime(Vector<WString>& stats, const wchar_t* name, u64 ms, uint
 	if (!ms && !count)
 		return;
 	wchar_t buf[512];
-	uint size = swprintf(buf, L"   %ls:%ls%ls", name, getPadding(name), toHourMinSec(ms, 7).c_str());
-	addCount(buf, size, count);
+	uint size = swprintf(buf, eacopy_sizeof_array(buf), L"   %ls:%ls%ls", name, getPadding(name), toHourMinSec(ms, 7).c_str());
+	addCount(buf, eacopy_sizeof_array(buf), size, count);
 	stats.push_back(buf);
 }
 
@@ -593,8 +950,8 @@ void populateStatsBytes(Vector<WString>& stats, const wchar_t* name, u64 bytes)
 	if (!bytes)
 		return;
 	wchar_t buf[512];
-	uint size = swprintf(buf, L"   %ls:%ls%ls", name, getPadding(name), toPretty(bytes, 7).c_str());
-	addCount(buf, size, 0);
+	uint size = swprintf(buf, eacopy_sizeof_array(buf), L"   %ls:%ls%ls", name, getPadding(name), toPretty(bytes, 7).c_str());
+	addCount(buf, eacopy_sizeof_array(buf), size, 0);
 	stats.push_back(buf);
 }
 void populateStatsValue(Vector<WString>& stats, const wchar_t* name, float value)
@@ -602,8 +959,8 @@ void populateStatsValue(Vector<WString>& stats, const wchar_t* name, float value
 	if (!value)
 		return;
 	wchar_t buf[512];
-	uint size = swprintf(buf, L"   %ls:%ls%8.1f", name, getPadding(name), value);
-	addCount(buf, size, 0);
+	uint size = swprintf(buf, eacopy_sizeof_array(buf), L"   %ls:%ls%8.1f", name, getPadding(name), value);
+	addCount(buf, eacopy_sizeof_array(buf), size, 0);
 	stats.push_back(buf);
 }
 
@@ -612,8 +969,8 @@ void populateStatsValue(Vector<WString>& stats, const wchar_t* name, uint value)
 	if (!value)
 		return;
 	wchar_t buf[512];
-	uint size = swprintf(buf, L"   %ls:%ls%8u", name, getPadding(name), value);
-	addCount(buf, size, 0);
+	uint size = swprintf(buf, eacopy_sizeof_array(buf), L"   %ls:%ls%8u", name, getPadding(name), value);
+	addCount(buf, eacopy_sizeof_array(buf), size, 0);
 	stats.push_back(buf);
 }
 
@@ -778,33 +1135,68 @@ findFirstFile(const wchar_t* searchStr, FindFileData& findFileData, IOStats& ioS
 	static_assert(sizeof(WIN32_FIND_DATAW) <= sizeof(FindFileData), "");
 	return FindFirstFileExW(searchStr, FindExInfoBasic, (WIN32_FIND_DATAW*)&findFileData, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
 #else
-	static_assert(sizeof(FindFileDataLinux) <= sizeof(FindFileData), "");
-	String str = toLinuxPath(searchStr);
-	
-	// TODO: BAAAAAAD
-	size_t starPos = str.find_first_of("*");
-	if (starPos != String::npos)
-		str.resize(starPos);
-	
-	DIR* dir = opendir(str.c_str());
-	if (!dir)
+	static_assert(sizeof(FindFileDataPosix) <= sizeof(FindFileData), "");
+	auto& fd = *(FindFileDataPosix*)&findFileData;
+
+	// Split search string in to directory and file name/wildcard
+	const wchar_t* lastSlash = nullptr;
+	for (const wchar_t* it = searchStr; *it; ++it)
+		if (*it == L'\\' || *it == L'/')
+			lastSlash = it;
+	WString dir = lastSlash ? WString(searchStr, lastSlash + 1) : WString();
+	const wchar_t* pattern = lastSlash ? lastSlash + 1 : searchStr;
+	String nativeDir = dir.empty() ? String(".") : toNativePath(dir.c_str());
+
+	auto setNotFoundError = [&]()
 	{
-		if (errno == ENOENT)
+		// Windows reports a missing directory as ERROR_PATH_NOT_FOUND and a missing file in an existing directory as ERROR_FILE_NOT_FOUND
+		struct stat st;
+		bool dirExists = stat(nativeDir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+		SetLastError(dirExists ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
+	};
+
+	if (!wcschr(pattern, L'*') && !wcschr(pattern, L'?'))
+	{
+		// No wildcards, just look up the single file
+		String fullPath = toNativePath(searchStr);
+		fd.attributes = getFileInfoNative(fd.info, fullPath.c_str(), getNativeFileName(fullPath));
+		if (!fd.attributes)
 		{
-			t_lastError = ERROR_PATH_NOT_FOUND;
+			if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)
+				setNotFoundError();
 			return InvalidFindFileHandle;
 		}
-		EACOPY_NOT_IMPLEMENTED
+		if (!stringCopy(fd.name, eacopy_sizeof_array(fd.name), pattern))
+		{
+			SetLastError(ERROR_FILENAME_EXCED_RANGE);
+			return InvalidFindFileHandle;
+		}
+		return new FindFileHandlePosix();
+	}
+
+	DIR* d = opendir(nativeDir.c_str());
+	if (!d)
+	{
+		if (errno == ENOENT || errno == ENOTDIR)
+			SetLastError(ERROR_PATH_NOT_FOUND);
+		else
+			setLastErrorFromErrno(errno);
 		return InvalidFindFileHandle;
 	}
-	auto& fd = *(FindFileDataLinux*)&findFileData;
 
-	strcpy(fd.path, str.c_str());
-	fd.entry = readdir(dir);
-	if (fd.entry)
-		return dir;
-	EACOPY_NOT_IMPLEMENTED //  Need to set error codes
-	closedir(dir);
+	auto handle = new FindFileHandlePosix();
+	handle->dir = d;
+	handle->dirPath = nativeDir;
+	if (handle->dirPath.back() != '/')
+		handle->dirPath += '/';
+	handle->pattern = pattern;
+
+	IOStats dummyStats; // Time is already tracked by this function
+	if (findNextFile(handle, findFileData, dummyStats))
+		return handle;
+
+	findClose(handle, dummyStats);
+	SetLastError(ERROR_FILE_NOT_FOUND);
 	return InvalidFindFileHandle;
 #endif
 }
@@ -816,21 +1208,39 @@ findNextFile(FindFileHandle handle, FindFileData& findFileData, IOStats& ioStats
 #if defined(_WIN32)
 	return FindNextFileW(handle, (WIN32_FIND_DATAW*)&findFileData) != 0;
 #else
-	auto dir = (DIR*)handle;
-	auto& fd = *(FindFileDataLinux*)&findFileData;
-	errno = 0;
-	fd.entry = readdir(dir);
-	if (fd.entry)
-		return true;
-	if (errno == 0)
+	auto& h = *(FindFileHandlePosix*)handle;
+	auto& fd = *(FindFileDataPosix*)&findFileData;
+	if (!h.dir)
 	{
-		t_lastError = ERROR_NO_MORE_FILES;
+		SetLastError(ERROR_NO_MORE_FILES);
 		return false;
 	}
 
-	EACOPY_NOT_IMPLEMENTED //  Need to set error codes
-	t_lastError = ERROR_INVALID_HANDLE;
-	return false;
+	while (true)
+	{
+		errno = 0;
+		dirent* entry = readdir(h.dir);
+		if (!entry)
+		{
+			if (errno == 0)
+				SetLastError(ERROR_NO_MORE_FILES);
+			else
+				setLastErrorFromErrno(errno);
+			return false;
+		}
+
+		WString name = toWString(entry->d_name);
+		if (!pathMatchSpec(name.c_str(), h.pattern.c_str()))
+			continue;
+		if (!stringCopy(fd.name, eacopy_sizeof_array(fd.name), name.c_str()))
+			continue;
+
+		String fullPath = h.dirPath + entry->d_name;
+		fd.attributes = getFileInfoNative(fd.info, fullPath.c_str(), entry->d_name);
+		if (!fd.attributes) // File was removed since readdir or is not a file we can copy (fifo, socket etc)
+			continue;
+		return true;
+	}
 #endif
 }
 
@@ -841,8 +1251,10 @@ findClose(FindFileHandle handle, IOStats& ioStats)
 #if defined(_WIN32)
 	FindClose(handle);
 #else
-	auto dir = (DIR*)handle;
-	closedir(dir);
+	auto h = (FindFileHandlePosix*)handle;
+	if (h->dir)
+		closedir(h->dir);
+	delete h;
 #endif
 }
 
@@ -856,33 +1268,9 @@ getFileInfo(FileInfo& outInfo, FindFileData& findFileData)
 	outInfo.fileSize = ((u64)fd.nFileSizeHigh << 32) + fd.nFileSizeLow;
 	return fd.dwFileAttributes;
 #else
-	auto& fd = *(FindFileDataLinux*)&findFileData;
-	struct stat st;
-	char fullPath[1024];
-	strcpy(fullPath, fd.path);
-	strcat(fullPath, fd.entry->d_name);
-	if (stat(fullPath, &st) == -1)
-	{
-		EACOPY_NOT_IMPLEMENTED
-		return 0;
-	}
-
-	outInfo.creationTime = { 0, 0 };
-	outInfo.lastWriteTime = { uint(st.st_mtim.tv_sec >> 32), uint(st.st_mtim.tv_sec) };
-	outInfo.fileSize = st.st_size;
-
-	uint attr = 0;
-	if ((st.st_mode & S_IWUSR) == 0)
-		attr |= FILE_ATTRIBUTE_READONLY;
-
-
-	if (fd.entry->d_type == DT_REG)
-		attr |= FILE_ATTRIBUTE_NORMAL;
-	else if (fd.entry->d_type == DT_DIR)
-		attr |= FILE_ATTRIBUTE_DIRECTORY;
-	else
-		EACOPY_NOT_IMPLEMENTED;
-	return attr;
+	auto& fd = *(FindFileDataPosix*)&findFileData;
+	outInfo = fd.info;
+	return fd.attributes;
 #endif
 }
 
@@ -921,9 +1309,7 @@ getFileName(FindFileData& findFileData)
 	auto& fd = *(WIN32_FIND_DATAW*)&findFileData;
 	return fd.cFileName;
 #else
-	auto& fd = *(FindFileDataLinux*)&findFileData;
-	WString temp(fd.entry->d_name, fd.entry->d_name + strlen(fd.entry->d_name));
-	stringCopy(fd.name, 512, temp.c_str());
+	auto& fd = *(FindFileDataPosix*)&findFileData;
 	return fd.name;
 #endif
 }
@@ -1016,37 +1402,8 @@ uint getFileInfo(FileInfo& outInfo, const wchar_t* fullFileName, IOStats& ioStat
 	outInfo.fileSize = ((u64)fd.nFileSizeHigh << 32) + fd.nFileSizeLow;
 	return fd.dwFileAttributes;
 	#else
-	String str = toLinuxPath(fullFileName);
-	if (str[str.size()-1] == '/')
-		str.resize(str.size()-1);
-
-	struct stat st;
-	if (stat(str.c_str(), &st) == -1)
-	{
-		if (errno == ENOENT)
-		{
-			t_lastError = ERROR_FILE_NOT_FOUND;
-			return 0;
-		}
-		EACOPY_NOT_IMPLEMENTED
-		return 0;
-	}
-
-	outInfo.creationTime = { 0, 0 };
-	outInfo.lastWriteTime = { uint(st.st_mtim.tv_sec >> 32), uint(st.st_mtim.tv_sec) };
-	outInfo.fileSize = st.st_size;
-
-	uint attr = 0;
-	if ((st.st_mode & S_IWUSR) == 0)
-		attr |= FILE_ATTRIBUTE_READONLY;
-
-	if ((st.st_mode & S_IFREG) != 0)
-		attr |= FILE_ATTRIBUTE_NORMAL;
-	else if ((st.st_mode & S_IFDIR) != 0)
-		attr |= FILE_ATTRIBUTE_DIRECTORY;
-	else
-		EACOPY_NOT_IMPLEMENTED
-	return attr;
+	String str = toNativePath(fullFileName);
+	return getFileInfoNative(outInfo, str.c_str(), getNativeFileName(str));
 	#endif
 }
 
@@ -1172,6 +1529,11 @@ bool ensureDirectory(const wchar_t* directory, uint attributes, IOStats& ioStats
 			return false;
 		}
 	}
+
+	#if !defined(_WIN32)
+	if (lastBackslash == directory) // Parent is the root directory
+		lastBackslash = nullptr;
+	#endif
 
 	if (lastBackslash)
 	{
@@ -1328,13 +1690,13 @@ bool deleteDirectory(const wchar_t* directory, IOStats& ioStats, bool errorOnMis
 
 bool isAbsolutePath(const wchar_t* path)
 {
+	#if defined(_WIN32)
 	uint pathLen = wcslen(path);
 	if (pathLen < 3)
 		return false;
-	#if defined(_WIN32)
 	return path[1] == ':' || (path[0] == '\\' && path[1] == '\\');
 	#else
-	return path[0] == '\\';
+	return path[0] == '\\' || path[0] == '/';
 	#endif
 }
 
@@ -1368,17 +1730,18 @@ bool openFileRead(const wchar_t* fullPath, FileHandle& outFile, IOStats& ioStats
 	logErrorf(L"Failed to open file %ls: %ls", fullPath, getErrorText(fullPath, GetLastError()).c_str());
 	return false;
 	#else
-	String path = toLinuxPath(fullPath);
-    int fileHandle = open(path.c_str(), O_RDONLY, 0);
+	// Note, there is no equivalent to denying other processes write access (sharedRead) so it is ignored
+	String path = toNativePath(fullPath);
+	int fileHandle;
+	do { fileHandle = open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (fileHandle == -1 && errno == EINTR);
 	if (fileHandle == -1)
 	{
+		setLastErrorFromErrno(errno);
 		outFile = InvalidFileHandle;
-		EACOPY_NOT_IMPLEMENTED
+		logErrorf(L"Failed to open file %ls: %ls", fullPath, getLastErrorText().c_str());
 		return false;
 	}
 	outFile = (FileHandle)(uintptr_t)fileHandle;
-	//if (!sharedRead)
-	//	flock(fileHandle, LOCK_EX); // This does not work.. don't know how to do this on linux
 	return true;
 	#endif
 }
@@ -1415,15 +1778,27 @@ bool openFileWrite(const wchar_t* fullPath, FileHandle& outFile, IOStats& ioStat
 	logErrorf(L"Trying to create file %ls: %ls", fullPath, getErrorText(fullPath, GetLastError()).c_str());
 	return false;
 	#else
-	String path = toLinuxPath(fullPath);
-    int fileHandle = open(path.c_str(), O_WRONLY | O_CREAT, 0644);
+	++ioStats.createWriteCount;
+	TimerScope _(ioStats.createWriteTime);
+	String path = toNativePath(fullPath);
+
+	// Make sure destination file is writeable (if exists) before we open it for write
+	if (!setFileWritableNative(path, true))
+		logInfof(L"This destination file has readonly attribute and unable to clear it: %ls\n", fullPath);
+
+	int flags = O_WRONLY | O_CLOEXEC | (createAlways ? (O_CREAT | O_TRUNC) : 0);
+	int fileHandle;
+	do { fileHandle = open(path.c_str(), flags, 0666); } while (fileHandle == -1 && errno == EINTR);
 	if (fileHandle == -1)
 	{
+		setLastErrorFromErrno(errno);
 		outFile = InvalidFileHandle;
-		EACOPY_NOT_IMPLEMENTED
+		logErrorf(L"Trying to create file %ls: %ls", fullPath, getLastErrorText().c_str());
 		return false;
 	}
 	outFile = (FileHandle)(uintptr_t)fileHandle;
+	if (hidden)
+		setNativeHiddenFlag(path, true);
 	return true;
 	#endif
 }
@@ -1465,19 +1840,25 @@ bool writeFile(const wchar_t* fullPath, FileHandle& file, const void* data, u64 
 	}
 	return true;
 	#else
-	int fileHandle = (int)(uintptr_t)file;
+	int fileHandle = fileDescriptor(file);
 	u64 left = dataSize;
 	while (left)
 	{
-		size_t  toWrite = (uint)min(left, u64(INT_MAX-1));
-		size_t written = write(fileHandle, data, toWrite);
+		size_t toWrite = (size_t)min(left, u64(INT_MAX-1));
+		ssize_t written = write(fileHandle, data, toWrite);
 		if (written == -1)
 		{
-			EACOPY_NOT_IMPLEMENTED
+			if (errno == EINTR)
+				continue;
+			setLastErrorFromErrno(errno);
+			logErrorf(L"Trying to write data to %ls: %ls", fullPath, getLastErrorText().c_str());
+			if (!overlapped)
+				if (close(fileHandle) == 0)
+					file = InvalidFileHandle;
 			return false;
 		}
-		(char*&)data += written;
-		left -= written;
+		(const char*&)data += written;
+		left -= u64(written);
 	}
 	return true;
 	#endif
@@ -1500,14 +1881,24 @@ bool readFile(const wchar_t* fullPath, FileHandle& file, void* destData, u64 toR
 	logErrorf(L"Fail reading file %ls: %ls", fullPath, getLastErrorText().c_str());
 	return false;
 	#else
-	int fileHandle = (int)(uintptr_t)file;
-	size_t size = ::read(fileHandle, destData, toRead);
-	if (size == -1)
+	// Keep reading until request is fulfilled or end of file is reached (same behavior as ReadFile on a file)
+	int fileHandle = fileDescriptor(file);
+	read = 0;
+	while (read < toRead)
 	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
+		ssize_t size = ::read(fileHandle, (u8*)destData + read, (size_t)min(toRead - read, u64(INT_MAX-1)));
+		if (size == -1)
+		{
+			if (errno == EINTR)
+				continue;
+			setLastErrorFromErrno(errno);
+			logErrorf(L"Fail reading file %ls: %ls", fullPath, getLastErrorText().c_str());
+			return false;
+		}
+		if (size == 0)
+			break;
+		read += u64(size);
 	}
-	read = size;
 	return true;
 	#endif
 }
@@ -1516,13 +1907,8 @@ bool setFileAttributes(const wchar_t* fullPath, FileHandle& file, uint attribute
 {
 	if (file == InvalidFileHandle)
 		return false;
-	#if defined(_WIN32)
 	SetFileAttributesW(fullPath, attributes);
 	return true;
-	#else
-	EACOPY_NOT_IMPLEMENTED
-	return false;
-	#endif
 }
 
 bool setFileLastWriteTime(const wchar_t* fullPath, FileHandle& file, FileTime lastWriteTime, IOStats& ioStats)
@@ -1547,7 +1933,16 @@ bool setFileLastWriteTime(const wchar_t* fullPath, FileHandle& file, FileTime la
 		file = InvalidFileHandle;
 	return false;
 	#else
-	EACOPY_NOT_IMPLEMENTED
+	struct timespec times[2];
+	times[0].tv_sec = 0;
+	times[0].tv_nsec = UTIME_OMIT; // Leave access time alone
+	times[1] = toTimespec(lastWriteTime);
+	if (futimens(fileDescriptor(file), times) == 0)
+		return true;
+	setLastErrorFromErrno(errno);
+	logErrorf(L"Failed to set file time on %ls: %ls", fullPath, getLastErrorText().c_str());
+	if (close(fileDescriptor(file)) == 0)
+		file = InvalidFileHandle;
 	return false;
 	#endif
 }
@@ -1567,7 +1962,10 @@ bool setFilePosition(const wchar_t* fullPath, FileHandle& file, u64 position, IO
 	logErrorf(L"Fail setting file position on file %ls: %ls", fullPath, getErrorText(lastError).c_str());
 	return false;
 	#else
-	EACOPY_NOT_IMPLEMENTED
+	if (lseek(fileDescriptor(file), off_t(position), SEEK_SET) != -1)
+		return true;
+	setLastErrorFromErrno(errno);
+	logErrorf(L"Fail setting file position on file %ls: %ls", fullPath, getLastErrorText().c_str());
 	return false;
 	#endif
 }
@@ -1586,14 +1984,13 @@ bool closeFile(const wchar_t* fullPath, FileHandle& file, AccessType accessType,
 		logErrorf(L"Failed to close file %ls", fullPath);
 	return success;
 	#else
-	int fileHandle = (int)(uintptr_t)file;
+	int fileHandle = fileDescriptor(file);
 	file = InvalidFileHandle;
-    if (close(fileHandle) == -1)
-	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
-	}
-	return true;
+	if (close(fileHandle) == 0)
+		return true;
+	setLastErrorFromErrno(errno);
+	logErrorf(L"Failed to close file %ls: %ls", fullPath, getLastErrorText().c_str());
+	return false;
 	#endif
 }
 
@@ -1619,13 +2016,20 @@ bool createFileLink(const wchar_t* fullPath, const FileInfo& info, const wchar_t
 
 	WString tempBuffer2;
 	sourcePath = convertToShortPath(sourcePath, tempBuffer2);
+	#endif
 	do
 	{
 		{
 			++ioStats.createLinkCount;
 			TimerScope _(ioStats.createLinkTime);
+			#if defined(_WIN32)
 			if (CreateHardLinkW(fullPath, sourcePath, NULL))
 				return true;
+			#else
+			if (link(toNativePath(sourcePath).c_str(), toNativePath(fullPath).c_str()) == 0)
+				return true;
+			setLastErrorFromErrno(errno);
+			#endif
 		}
 
 		uint error = GetLastError();
@@ -1656,10 +2060,6 @@ bool createFileLink(const wchar_t* fullPath, const FileInfo& info, const wchar_t
 	} while (true); // Should only really get here once
 
 	return false;
-	#else
-	EACOPY_NOT_IMPLEMENTED
-	return false;
-	#endif
 }
 
 #if defined(_WIN32)
@@ -1914,96 +2314,126 @@ bool copyFile(const wchar_t* source, const FileInfo& sourceInfo, uint sourceAttr
 
 	#else
 
-	int destFlags = O_WRONLY | O_CREAT;
-	if (failIfExists)
-		destFlags |= O_EXCL;
-	String to = toLinuxPath(dest);
-    int destHandle = open(to.c_str(), destFlags, 0644);
-	if (destHandle == -1)
-	{
-		if (errno == EEXIST)
-		{
-			outExisted = true;
-			return false;
-		}
-		if (errno == EACCES)
-		{
-			outExisted = true;
-			t_lastError = FILE_ATTRIBUTE_READONLY;
-			return false;
-		}
-		EACOPY_NOT_IMPLEMENTED
-		return false;
-	}
+	// useSystemCopy and useBufferedIO are ignored, a plain read/write loop is used
+	String from = toNativePath(source);
+	String to = toNativePath(dest);
 
-	String from = toLinuxPath(source);
-	int sourceHandle = open(from.c_str(), O_RDONLY, 0);
+	// Make sure destination file is writeable (if exists) before we open it for write
+	if (!failIfExists && !setFileWritableNative(to, true))
+		logInfof(L"This destination file has readonly attribute and unable to clear it: %ls\n", dest);
+
+	++ioStats.createReadCount;
+	u64 startCreateReadTime = getTime();
+	int sourceHandle;
+	do { sourceHandle = open(from.c_str(), O_RDONLY | O_CLOEXEC); } while (sourceHandle == -1 && errno == EINTR);
+	ioStats.createReadTime += getTime() - startCreateReadTime;
 	if (sourceHandle == -1)
 	{
-		EACOPY_NOT_IMPLEMENTED
+		setLastErrorFromErrno(errno);
+		logErrorf(L"Failed to open file %ls for read: %ls", source, getLastErrorText().c_str());
 		return false;
 	}
 
-	u64 written = 0;
-	u8* buf = copyContext.buffers[0];
-    while (true)
+	bool result = true;
+	ScopeGuard sourceGuard([&]() { FileHandle h = (FileHandle)(uintptr_t)sourceHandle; result &= closeFile(source, h, AccessType_Read, ioStats); });
+
+	struct stat sourceStat;
+	if (fstat(sourceHandle, &sourceStat) != 0)
 	{
-		size_t size = read(sourceHandle, buf, CopyContextBufferSize);
+		setLastErrorFromErrno(errno);
+		logErrorf(L"Failed to get file info for %ls: %ls", source, getLastErrorText().c_str());
+		return false;
+	}
+
+	++ioStats.createWriteCount;
+	u64 startCreateWriteTime = getTime();
+	int destFlags = O_WRONLY | O_CREAT | O_CLOEXEC | (failIfExists ? O_EXCL : O_TRUNC);
+	int destHandle;
+	do { destHandle = open(to.c_str(), destFlags, 0600); } while (destHandle == -1 && errno == EINTR);
+	ioStats.createWriteTime += getTime() - startCreateWriteTime;
+	if (destHandle == -1)
+	{
+		int err = errno;
+		setLastErrorFromErrno(err);
+		if (err == EEXIST)
+		{
+			SetLastError(ERROR_FILE_EXISTS);
+			outExisted = true;
+			return false;
+		}
+		logErrorf(L"Failed to create file %ls: %ls", dest, getLastErrorText().c_str());
+		return false;
+	}
+
+	FileHandle destFile = (FileHandle)(uintptr_t)destHandle;
+	ScopeGuard destGuard([&]() { result &= closeFile(dest, destFile, AccessType_Write, ioStats); });
+
+	auto failAndDeleteDest = [&]()
+	{
+		// In the event the copy fails, we need to delete the dest file for the next retry
+		destGuard.execute();
+		unlink(to.c_str());
+		return false;
+	};
+
+	u8* buffer = copyContext.buffers[0];
+	u64 written = 0;
+	while (true)
+	{
+		ssize_t size;
+		{
+			++ioStats.readCount;
+			TimerScope _(ioStats.readTime);
+			size = read(sourceHandle, buffer, CopyContextBufferSize);
+		}
 		if (size == 0)
 			break;
 		if (size == -1)
 		{
-			EACOPY_NOT_IMPLEMENTED
-			break;
+			if (errno == EINTR)
+				continue;
+			setLastErrorFromErrno(errno);
+			logErrorf(L"Fail reading file %ls: %ls", source, getLastErrorText().c_str());
+			return failAndDeleteDest();
 		}
-        if (write(destHandle, buf, size) == -1)
+
+		++ioStats.writeCount;
+		TimerScope _(ioStats.writeTime);
+		ssize_t pos = 0;
+		while (pos < size)
 		{
-			EACOPY_NOT_IMPLEMENTED
-			break;
+			ssize_t res = write(destHandle, buffer + pos, size_t(size - pos));
+			if (res == -1)
+			{
+				if (errno == EINTR)
+					continue;
+				setLastErrorFromErrno(errno);
+				logErrorf(L"Fail writing file %ls: %ls", dest, getLastErrorText().c_str());
+				return failAndDeleteDest();
+			}
+			pos += res;
 		}
-		written += size;
+		written += u64(size);
 	}
 
-	if (ftruncate(destHandle, written) == -1)
+	// Copy permission bits (this is what carries the readonly attribute and executable bits)
+	if (fchmod(destHandle, sourceStat.st_mode & 07777) != 0)
 	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
+		setLastErrorFromErrno(errno);
+		logErrorf(L"Failed to set permissions on %ls: %ls", dest, getLastErrorText().c_str());
+		return failAndDeleteDest();
 	}
 
+	#if defined(__APPLE__)
+	if (sourceStat.st_flags & UF_HIDDEN)
+		fchflags(destHandle, UF_HIDDEN);
+	#endif
 
-	if (close(sourceHandle) == -1)
-	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
-	}
+	if (!setFileLastWriteTime(dest, destFile, sourceInfo.lastWriteTime, ioStats))
+		return failAndDeleteDest();
 
-	if (close(destHandle) == -1)
-	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
-	}
-
-
-	struct stat sourceStat;
-	if (stat(from.c_str(), &sourceStat) == -1)
-	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
-	}
-
-	utimbuf newTimes;
-	newTimes.actime = time(NULL);
-	newTimes.modtime = sourceStat.st_mtime;
-
-	if (utime(to.c_str(), &newTimes) == -1)
-	{
-		EACOPY_NOT_IMPLEMENTED
-		return false;
-	}
-
-	outBytesCopied += written;
-
-	return true;
+	outBytesCopied = written;
+	return result;
 	#endif
 }
 
@@ -2030,11 +2460,20 @@ bool deleteFile(const wchar_t* fullPath, IOStats& ioStats, bool errorOnMissingFi
 	logErrorf(L"Failed to delete file %ls. Reason: %ls", fullPath, getErrorText(error).c_str());
 	return false;
 	#else
-
-	String file = toLinuxPath(validFullPath);
-	if (remove(file.c_str()) == 0)
+	if (unlink(toNativePath(fullPath).c_str()) == 0)
 		return true;
-	EACOPY_NOT_IMPLEMENTED
+
+	setLastErrorFromErrno(errno);
+	uint error = GetLastError();
+	if (!isError(error, errorOnMissingFile))
+		return true;
+
+	if (ERROR_FILE_NOT_FOUND == error)
+	{
+		logErrorf(L"File not found. Failed to delete file %ls", fullPath);
+		return false;
+	}
+	logErrorf(L"Failed to delete file %ls. Reason: %ls", fullPath, getErrorText(error).c_str());
 	return false;
 	#endif
 }
@@ -2043,8 +2482,14 @@ bool moveFile(const wchar_t* source, const wchar_t* dest, IOStats& ioStats)
 {
 	++ioStats.moveFileCount;
 	TimerScope _(ioStats.moveFileTime);
+	#if defined(_WIN32)
 	if (MoveFileExW(source, dest, MOVEFILE_REPLACE_EXISTING))
 		return true;
+	#else
+	if (rename(toNativePath(source).c_str(), toNativePath(dest).c_str()) == 0)
+		return true;
+	setLastErrorFromErrno(errno);
+	#endif
 	logErrorf(L"Failed to move file from %ls to %ls. Reason: %ls", source, dest, getLastErrorText().c_str());
 	return false;
 }
@@ -2090,14 +2535,7 @@ bool setFileWritable(const wchar_t* fullPath, bool writable)
 		return true;
 	}
 	#else
-	String file = toLinuxPath(fullPath);
-	int mode = S_IREAD;
-	if (writable)
-		mode |= S_IWRITE;
-    if (chmod(file.c_str(), mode) == 0)
-		return true;
-	EACOPY_NOT_IMPLEMENTED
-	return false;
+	return setFileWritableNative(toNativePath(fullPath), writable);
 	#endif
 }
 
@@ -2108,7 +2546,7 @@ bool setFileHidden(const wchar_t* fullPath, bool hidden)
 	fullPath = convertToShortPath(fullPath, temp);
 	return SetFileAttributesW(fullPath, hidden ? FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_NORMAL) != 0;
 #else
-	EACOPY_NOT_IMPLEMENTED
+	return setNativeHiddenFlag(toNativePath(fullPath), hidden);
 #endif
 }
 
@@ -2147,13 +2585,10 @@ u64 getTime()
 	li.HighPart = ft.dwHighDateTime;
 	return (li.QuadPart - 116444736000000000LL);
 	#else
-	timeval tv;
-    u64 result = 11644473600LL;
-    gettimeofday(&tv, NULL);
-    result += tv.tv_sec;
-    result *= 10000000LL;
-    result += tv.tv_usec * 10;
-    return result;
+	// Same unit and epoch as the windows version (100 nanoseconds since 1970)
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	return u64(ts.tv_sec) * 10000000ull + u64(ts.tv_nsec) / 100;
 #endif
 }
 
@@ -2165,6 +2600,91 @@ bool equalsIgnoreCase(const wchar_t* a, const wchar_t* b)
 bool lessIgnoreCase(const wchar_t* a, const wchar_t* b)
 {
 	return _wcsicmp(a, b) < 0;
+}
+
+// Windows and macOS (by default) have case-insensitive file systems, Linux is case-sensitive
+#if defined(_WIN32) || defined(__APPLE__)
+#define EACOPY_CASE_INSENSITIVE_PATHS 1
+#else
+#define EACOPY_CASE_INSENSITIVE_PATHS 0
+#endif
+
+bool pathEquals(const wchar_t* a, const wchar_t* b)
+{
+	return EACOPY_CASE_INSENSITIVE_PATHS ? _wcsicmp(a, b) == 0 : wcscmp(a, b) == 0;
+}
+
+bool pathLess(const wchar_t* a, const wchar_t* b)
+{
+	return EACOPY_CASE_INSENSITIVE_PATHS ? _wcsicmp(a, b) < 0 : wcscmp(a, b) < 0;
+}
+
+bool pathStartsWith(const wchar_t* str, const wchar_t* prefix, size_t prefixLen)
+{
+	return EACOPY_CASE_INSENSITIVE_PATHS ? _wcsnicmp(str, prefix, prefixLen) == 0 : wcsncmp(str, prefix, prefixLen) == 0;
+}
+
+#if !defined(_WIN32)
+bool wildcardMatch(const wchar_t* str, const wchar_t* pattern, const wchar_t* patternEnd)
+{
+	auto charEquals = [](wchar_t a, wchar_t b) { return EACOPY_CASE_INSENSITIVE_PATHS ? towlower(a) == towlower(b) : a == b; };
+
+	// Iterative matching with backtracking to the last '*'
+	const wchar_t* starPattern = nullptr;
+	const wchar_t* starStr = nullptr;
+	while (*str)
+	{
+		if (pattern != patternEnd && *pattern == L'*')
+		{
+			starPattern = ++pattern;
+			starStr = str;
+		}
+		else if (pattern != patternEnd && (*pattern == L'?' || charEquals(*pattern, *str)))
+		{
+			++pattern;
+			++str;
+		}
+		else if (starPattern)
+		{
+			pattern = starPattern;
+			str = ++starStr;
+		}
+		else
+			return false;
+	}
+	while (pattern != patternEnd && *pattern == L'*')
+		++pattern;
+	return pattern == patternEnd;
+}
+#endif
+
+bool pathMatchSpec(const wchar_t* path, const wchar_t* spec)
+{
+	#if defined(_WIN32)
+	return PathMatchSpecW(path, spec) != 0;
+	#else
+	// Same semantics as PathMatchSpecW: multiple patterns can be separated by ';' and "*.*" matches everything
+	while (*spec)
+	{
+		while (*spec == L' ')
+			++spec;
+		const wchar_t* end = spec;
+		while (*end && *end != L';')
+			++end;
+		const wchar_t* trimmedEnd = end;
+		while (trimmedEnd != spec && trimmedEnd[-1] == L' ')
+			--trimmedEnd;
+
+		size_t len = size_t(trimmedEnd - spec);
+		if (len == 3 && wcsncmp(spec, L"*.*", 3) == 0)
+			return true;
+		if (len && wildcardMatch(path, spec, trimmedEnd))
+			return true;
+
+		spec = *end ? end + 1 : end;
+	}
+	return false;
+	#endif
 }
 
 bool startsWithIgnoreCase(const wchar_t* str, const wchar_t* substr)
@@ -2202,8 +2722,10 @@ WString getErrorText(uint error)
 	LocalFree((HLOCAL)lpszTemp);
 	return std::move(res);
 	#else
+	if (int err = errorToErrno(error))
+		return toWString(strerror(err));
 	wchar_t buffer[128];
-	swprintf(buffer, 128, L"ERROR: %i", error);
+	swprintf(buffer, 128, L"Error %u", error);
 	return WString(buffer);
 	#endif
 }
@@ -2323,7 +2845,7 @@ WString toHourMinSec(u64 time, uint alignment)
 	}
 	else if (!days)
 	{
-		StringCbPrintfW(dest, 64, L"%02u:%02u:%02u", hours, minutes, seconds);
+		StringCbPrintfW(dest, 64, L"%02u:%02u:%02u", uint(hours), uint(minutes), uint(seconds));
 	}
 	else
 	{
@@ -2332,7 +2854,7 @@ WString toHourMinSec(u64 time, uint alignment)
 		wcscat_s(printfDest, 64, L"d ");
 		printfDest += wcslen(printfDest);
 
-		StringCbPrintfW(printfDest, 64, L"%02u:%02u", hours, minutes);
+		StringCbPrintfW(printfDest, 64, L"%02u:%02u", uint(hours), uint(minutes));
 	}
 
 	uint len = (uint)wcslen(dest);
@@ -2346,11 +2868,92 @@ WString toHourMinSec(u64 time, uint alignment)
 	return dest;
 }
 
+#if defined(_WIN32)
 String toString(const wchar_t* str)
 {
 	using convert_type = std::codecvt_utf8<wchar_t>;
 	return std::wstring_convert<convert_type, wchar_t>().to_bytes( str );
 }
+
+WString toWString(const char* str)
+{
+	return WString(str, str + strlen(str));
+}
+#else
+// UTF-8 <-> UTF-32. File names on Linux are just bytes and are not required to be valid UTF-8, so bytes that are not
+// part of a valid sequence are mapped to U+DC80..U+DCFF and back again (same idea as Python's "surrogateescape").
+// This makes the round trip lossless for any file name.
+String toString(const wchar_t* str)
+{
+	String out;
+	for (; *str; ++str)
+	{
+		uint32_t c = uint32_t(*str);
+		if (c >= 0xDC80 && c <= 0xDCFF)
+			out += char(c - 0xDC00);
+		else if (c < 0x80)
+			out += char(c);
+		else if (c < 0x800)
+		{
+			out += char(0xC0 | (c >> 6));
+			out += char(0x80 | (c & 0x3F));
+		}
+		else if (c < 0x10000)
+		{
+			out += char(0xE0 | (c >> 12));
+			out += char(0x80 | ((c >> 6) & 0x3F));
+			out += char(0x80 | (c & 0x3F));
+		}
+		else if (c <= 0x10FFFF)
+		{
+			out += char(0xF0 | (c >> 18));
+			out += char(0x80 | ((c >> 12) & 0x3F));
+			out += char(0x80 | ((c >> 6) & 0x3F));
+			out += char(0x80 | (c & 0x3F));
+		}
+		else
+			out += '?';
+	}
+	return out;
+}
+
+WString toWString(const char* str)
+{
+	WString out;
+	auto s = (const u8*)str;
+	while (*s)
+	{
+		u8 b = *s;
+		uint32_t c;
+		int len;
+		if (b < 0x80) { c = b; len = 1; }
+		else if (b >= 0xC2 && b <= 0xDF) { c = b & 0x1F; len = 2; }
+		else if (b >= 0xE0 && b <= 0xEF) { c = b & 0x0F; len = 3; }
+		else if (b >= 0xF0 && b <= 0xF4) { c = b & 0x07; len = 4; }
+		else { out += wchar_t(0xDC00 + b); ++s; continue; }
+
+		bool valid = true;
+		for (int i = 1; i < len; ++i)
+		{
+			if ((s[i] & 0xC0) != 0x80) { valid = false; break; }
+			c = (c << 6) | (s[i] & 0x3F);
+		}
+		// Reject overlong encodings, surrogates and values above U+10FFFF
+		if (valid && ((len == 3 && c < 0x800) || (len == 4 && (c < 0x10000 || c > 0x10FFFF)) || (c >= 0xD800 && c <= 0xDFFF)))
+			valid = false;
+
+		if (!valid)
+		{
+			out += wchar_t(0xDC00 + b);
+			++s;
+			continue;
+		}
+		out += wchar_t(c);
+		s += len;
+	}
+	return out;
+}
+#endif
 
 void itow(int value, wchar_t* dst, uint dstCapacity)
 {
@@ -2363,7 +2966,22 @@ void itow(int value, wchar_t* dst, uint dstCapacity)
 
 int stringEquals(const wchar_t* a, const wchar_t* b) { return wcscmp(a, b) == 0; }
 int	stringEquals(const char* a, const char* b) { return strcmp(a, b) == 0; }
+#if defined(_WIN32)
 bool stringCopy(wchar_t* dest, uint destCapacity, const wchar_t* source) { return wcscpy_s(dest, destCapacity, source) == 0; }
+#else
+bool stringCopy(wchar_t* dest, uint destCapacity, const wchar_t* source)
+{
+	size_t len = wcslen(source);
+	if (len >= destCapacity)
+	{
+		if (destCapacity)
+			dest[0] = 0;
+		return false;
+	}
+	wmemcpy(dest, source, len + 1);
+	return true;
+}
+#endif
 WString getVersionString(uint major, uint minor, bool isDebug)
 {
 	wchar_t buffer[64];
@@ -2382,9 +3000,10 @@ FileKey::operator<(const FileKey& o) const
 		return cmp < 0;
 
 	// Sort by write time first (we need this for delta-copy)
-	LONG timeDiff = CompareFileTime((FILETIME*)&lastWriteTime, (FILETIME*)&o.lastWriteTime);
-	if (timeDiff != 0)
-		return timeDiff < 0;
+	u64 time = (u64(lastWriteTime.dwHighDateTime) << 32) | lastWriteTime.dwLowDateTime;
+	u64 otherTime = (u64(o.lastWriteTime.dwHighDateTime) << 32) | o.lastWriteTime.dwLowDateTime;
+	if (time != otherTime)
+		return time < otherTime;
 
 	return fileSize < o.fileSize;
 }
@@ -2617,20 +3236,22 @@ FileDatabase::readFile(const wchar_t* fullPath, IOStats& ioStats)
 			return;
 		}
 
-		if (fullNameLen+1 >= MaxPath)
+		uint fullNameChars = fullNameLen / sizeof(wchar_t);
+		if (fullNameLen % sizeof(wchar_t) != 0 || fullNameChars + 1 >= MaxPath)
 			return;
 
 		u16 keyLen;
 		if (!eacopy::readFile(fullPath, handle, &keyLen, sizeof(keyLen), read, ioStats) || read != sizeof(keyLen))
 			return;
 
-		u8 nameBuffer[MaxPath];
+		wchar_t nameBuffer[MaxPath];
 		if (!eacopy::readFile(fullPath, handle, nameBuffer, fullNameLen, read, ioStats) || read != fullNameLen)
 			return;
 
-		nameBuffer[fullNameLen] = 0;
-		nameBuffer[fullNameLen+1] = 0;
-		WString fullFileName = (wchar_t*)nameBuffer;
+		nameBuffer[fullNameChars] = 0;
+		WString fullFileName = nameBuffer;
+		if (keyLen > fullFileName.size())
+			return;
 
 		const wchar_t* fileName = fullFileName.c_str() + fullFileName.size() - keyLen;
 
@@ -2667,7 +3288,7 @@ FileDatabase::writeFile(const wchar_t* fullPath, IOStats& ioStats)
 		WString& fullFileName = findIt->second.name;
 		Hash hash = findIt->second.hash;
 
-		u16 nameLen = fullFileName.size() * 2; // wchar
+		u16 nameLen = u16(fullFileName.size() * sizeof(wchar_t));
 		if (!eacopy::writeFile(fullPath, handle, &nameLen, sizeof(nameLen), ioStats))
 			return;
 		u16 keyLen = key.name.size();
@@ -2701,10 +3322,15 @@ bool
 HashContext::init()
 {
 	TimerScope _(m_time); // Skip these since they makes the user think hashing happens when it is not
+	#if defined(_WIN32)
 	if (CryptAcquireContext(&(HCRYPTPROV&)m_handle, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
 		return true;
 	logErrorf(L"CryptAcquireContext failed: %ls", getLastErrorText().c_str());
 	return false;
+	#else
+	m_handle = (void*)1; // No context needed
+	return true;
+	#endif
 }
 
 HashContext::~HashContext()
@@ -2712,7 +3338,9 @@ HashContext::~HashContext()
 	if (!m_handle)
 		return;
 	TimerScope _(m_time); // Skip these since they makes the user think hashing happens when it is not
+	#if defined(_WIN32)
 	CryptReleaseContext((HCRYPTPROV&)m_handle, 0);
+	#endif
 }
 
 HashBuilder::HashBuilder(HashContext& c) : m_context(c)
@@ -2723,35 +3351,56 @@ HashBuilder::HashBuilder(HashContext& c) : m_context(c)
 	++m_context.m_count;
 	TimerScope _(m_context.m_time);
 
+	#if defined(_WIN32)
 	if (!CryptCreateHash((HCRYPTPROV&)m_context.m_handle, CALG_MD5, 0, 0, &(HCRYPTHASH&)m_handle))
 		logErrorf(L"CryptCreateHash failed: %ls", getLastErrorText().c_str());
+	#else
+	m_handle = new Md5Context();
+	#endif
 }
 
 HashBuilder::~HashBuilder()
 {
 	TimerScope _(m_context.m_time);
+	#if defined(_WIN32)
 	CryptDestroyHash((HCRYPTHASH&)m_handle);
+	#else
+	delete (Md5Context*)m_handle;
+	#endif
 }
 
 bool
 HashBuilder::add(u8* data, u64 size)
 {
 	TimerScope _(m_context.m_time);
+	#if defined(_WIN32)
 	if (CryptHashData((HCRYPTHASH&)m_handle, data, size, 0))
 		return true;
 	logErrorf(L"CryptHashData failed: %ls", getLastErrorText().c_str());
 	return false;
+	#else
+	md5Update(*(Md5Context*)m_handle, data, size);
+	return true;
+	#endif
 }
 
 bool
 HashBuilder::getHash(Hash& outHash)
 {
 	TimerScope _(m_context.m_time);
+	#if defined(_WIN32)
 	DWORD cbHash = sizeof(Hash);
 	if (CryptGetHashParam((HCRYPTHASH&)m_handle, HP_HASHVAL, (BYTE*)&outHash, &cbHash, 0))
 		return true;
 	logErrorf(L"CryptGetHashParam failed: %ls", getLastErrorText().c_str());
 	return false;
+	#else
+	static_assert(sizeof(Hash) == 16, "Hash must hold an MD5 digest");
+	u8 digest[16];
+	md5Final(*(Md5Context*)m_handle, digest);
+	memcpy(&outHash, digest, sizeof(digest));
+	return true;
+	#endif
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/tcp.h>
+#include <errno.h>
 #include <netdb.h>
 #include <unistd.h>
 #endif
@@ -639,8 +640,7 @@ int getAddrInfoW(const wchar_t* name, const wchar_t* service, const AddrInfo* hi
 	#if defined(_WIN32)
 	return GetAddrInfoW(name, service, hints, result);
 	#else
-	EACOPY_NOT_IMPLEMENTED
-	return 0;
+	return getaddrinfo(eacopy::toString(name).c_str(), service ? eacopy::toString(service).c_str() : nullptr, hints, result);
 	#endif
 }
 
@@ -649,8 +649,7 @@ int getLastNetworkError()
 	#if defined(_WIN32)
 	return WSAGetLastError();
 	#else
-	EACOPY_NOT_IMPLEMENTED
-	return 0;
+	return errno;
 	#endif
 }
 

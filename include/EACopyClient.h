@@ -146,7 +146,7 @@ private:
 	using				HandleFileOrWildcardFunc = Function<bool(char*)>;
 	using				CopyEntries = List<CopyEntry>;
 	using				DirEntries = List<DirEntry>;
-	using				CachedFindFileEntries = std::map<WString, Set<WString, NoCaseWStringLess>, NoCaseWStringLess>;
+	using				CachedFindFileEntries = std::map<WString, Set<WString, PathLess>, PathLess>;
 	class				Connection;
 	struct				NameAndFileInfo { WString name; FileInfo info; uint attributes = 0u; };
 

@@ -79,7 +79,11 @@ public:
 	template<class Functor> void scoped(const Functor& f) { enter(); f(); leave(); }
 
 private:
+	#if defined(_WIN32)
 	u64					data[5];
+	#else
+	u64					data[8]; // pthread_mutex_t is 64 bytes on macOS, 40 on Linux
+	#endif
 };
 
 class ScopedCriticalSection 
@@ -106,10 +110,6 @@ public:
 	bool				isSet(uint timeOutMs = 0xFFFFFFFF);
 
 private:
-	#if !defined(_WIN32)
-	CriticalSection		cs;
-	#endif
-
 	void*				ev;
 };
 
@@ -161,6 +161,10 @@ inline u64				timeToMs(u64 time) { return time / 10000; }
 bool					equalsIgnoreCase(const wchar_t* a, const wchar_t* b);
 bool					lessIgnoreCase(const wchar_t* a, const wchar_t* b);
 bool					startsWithIgnoreCase(const wchar_t* str, const wchar_t* substr);
+bool					pathEquals(const wchar_t* a, const wchar_t* b);
+bool					pathLess(const wchar_t* a, const wchar_t* b);
+bool					pathStartsWith(const wchar_t* str, const wchar_t* prefix, size_t prefixLen);
+bool					pathMatchSpec(const wchar_t* path, const wchar_t* spec);
 WString					getErrorText(uint error);
 WString					getErrorText(const wchar_t* resourceName, uint error);
 WString					getLastErrorText();
@@ -168,6 +172,7 @@ WString					getProcessesUsingResource(const wchar_t* resourceName);
 WString					toPretty(u64 bytes, uint alignment = 0);
 WString					toHourMinSec(u64 time, uint alignment = 0);
 String					toString(const wchar_t* str);
+WString					toWString(const char* str); // Windows: widens each byte. Elsewhere: decodes UTF-8
 void					itow(int value, wchar_t* dst, uint dstCapacity);
 int						stringEquals(const wchar_t* a, const wchar_t* b);
 int						stringEquals(const char* a, const char* b);
@@ -252,8 +257,9 @@ enum AccessType
 	AccessType_Write,
 };
 
-struct					NoCaseWStringLess { bool operator()(const WString& a, const WString& b) const { return lessIgnoreCase(a.c_str(), b.c_str()); } };
-using					FilesSet = Set<WString, NoCaseWStringLess>;
+// Orders paths the way the file system compares them (case-insensitive on Windows/macOS, case-sensitive on Linux)
+struct					PathLess { bool operator()(const WString& a, const WString& b) const { return pathLess(a.c_str(), b.c_str()); } };
+using					FilesSet = Set<WString, PathLess>;
 
 enum					UseBufferedIO { UseBufferedIO_Auto, UseBufferedIO_Enabled, UseBufferedIO_Disabled };
 bool					getUseBufferedIO(UseBufferedIO use, u64 fileSize);
@@ -464,10 +470,16 @@ constexpr bool isDebug = true;
 
 #if defined(_WIN32)
 #else
+// Minimal Win32 vocabulary so the shared code can stay platform neutral.
+// Error codes from GetLastError() are Win32 values; errno values without a Win32 equivalent are
+// reported as (ErrorFromErrnoFlag | errno), which getErrorText() turns back into strerror text.
+enum : uint { ErrorFromErrnoFlag = 0x20000000 }; // Bit 29 is reserved for application defined error codes on Windows
 void Sleep(uint milliseconds);
 uint GetLastError();
+void SetLastError(uint error);
+void setLastErrorFromErrno(int err);
+bool RemoveDirectoryW(const wchar_t* path); // Removes an empty directory, or a symlink to a directory
 #define StringCbPrintfW swprintf
-#define wcscpy_s(a, b, c) wcscpy(a, c)
 #define wcscat_s(a, b, c) wcscat(a, c)
 #define vswprintf_s vswprintf
 #define MAX_PATH 260
@@ -475,15 +487,29 @@ uint GetLastError();
 #define _wcsnicmp wcsncasecmp
 #define FILE_ATTRIBUTE_READONLY             0x00000001  
 #define FILE_ATTRIBUTE_HIDDEN               0x00000002  
+#define FILE_ATTRIBUTE_SYSTEM               0x00000004  
 #define FILE_ATTRIBUTE_DIRECTORY            0x00000010  
+#define FILE_ATTRIBUTE_ARCHIVE              0x00000020  
 #define FILE_ATTRIBUTE_NORMAL               0x00000080  
+#define FILE_ATTRIBUTE_TEMPORARY            0x00000100  
 #define FILE_ATTRIBUTE_REPARSE_POINT        0x00000400  
+#define FILE_ATTRIBUTE_COMPRESSED           0x00000800  
+#define FILE_ATTRIBUTE_OFFLINE              0x00001000  
+#define FILE_ATTRIBUTE_NOT_CONTENT_INDEXED  0x00002000  
+#define FILE_ATTRIBUTE_ENCRYPTED            0x00004000  
 #define ERROR_FILE_NOT_FOUND             2L
 #define ERROR_PATH_NOT_FOUND             3L
+#define ERROR_ACCESS_DENIED              5L
 #define ERROR_INVALID_HANDLE             6L
+#define ERROR_NOT_SAME_DEVICE            17L
 #define ERROR_NO_MORE_FILES              18L
-#define ERROR_ALREADY_EXISTS             183L
 #define ERROR_SHARING_VIOLATION          32L
+#define ERROR_FILE_EXISTS                80L
+#define ERROR_INVALID_PARAMETER          87L
+#define ERROR_DISK_FULL                  112L
+#define ERROR_DIR_NOT_EMPTY              145L
+#define ERROR_ALREADY_EXISTS             183L
+#define ERROR_FILENAME_EXCED_RANGE       206L
 #endif
 
 #define EACOPY_NOT_IMPLEMENTED { Sleep(1000); fflush(stdout); assert(false); }

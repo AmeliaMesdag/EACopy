@@ -12,6 +12,7 @@
 #else
 #include <algorithm>
 #include <limits.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -37,9 +38,16 @@ namespace eacopy
 // Some network share on another machine than where the EACopyService run
 #define DEFAULT_EXTERNAL_DEST_DIR L""
 #else
+// Relative to $TMPDIR (or /tmp). Can be overridden with "EACopyTest source destination"
 #define DEFAULT_SOURCE_DIR  L"EACopyTest/source"
 #define DEFAULT_DEST_DIR  L"EACopyTest/dest"
 #define DEFAULT_EXTERNAL_DEST_DIR L""
+#endif
+
+#if defined(_WIN32)
+#define HIDDEN_TEST_FILE HIDDEN_TEST_FILE
+#else
+#define HIDDEN_TEST_FILE L".Hidden.txt" // Files are hidden by name (Linux has no hidden flag)
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -106,9 +114,6 @@ private:
 	bool m_isServerReady = false;
 	Thread m_serverThread;
 };
-#else
-constexpr wchar_t ServerVersion[] = "NOSERVER";
-#define MAX_PATH 260
 #endif
 
 
@@ -147,8 +152,8 @@ struct TestBase
 				clientLog.init((name + L"_ClientLog.txt").c_str(), true, false);
 				serverLog.init((name + L"_ServerLog.txt").c_str(), true, false);
 			}
-			wprintf(L"Running test %2u/%u '%ls'...", testIndex, count, name.c_str());
-			fflush(stdout);
+			logInfof(L"Running test %2u/%u '%ls'...", testIndex, count, name.c_str());
+			logFlush();
 			IOStats stats;
 			EACOPY_ASSERT(deleteDirectory(testSourceDir.c_str(), stats));
 			EACOPY_ASSERT(deleteDirectory(testDestDir.c_str(), stats));
@@ -160,7 +165,8 @@ struct TestBase
 			u64 endTime = getTime();
 			if (!skipped)
 			{
-				wprintf(L"Done (%ls)\n", toHourMinSec(endTime - startTime - m_setupTime).c_str());
+				logInfoLinef(L"Done (%ls)", toHourMinSec(endTime - startTime - m_setupTime).c_str());
+				logFlush();
 				++s_successCount;
 			}
 			else
@@ -203,12 +209,14 @@ struct TestBase
 		return settings;
 	}
 
+	#if defined(_WIN32)
 	ServerSettings getDefaultServerSettings()
 	{
 		ServerSettings settings;
 		settings.useSecurityFile = false;
 		return settings;
 	}
+	#endif
 
 	void createTestFile(const wchar_t* name, u64 size, bool source = true, uint attributes = 0)
 	{
@@ -246,6 +254,11 @@ struct TestBase
 		if (attributes != 0) {
 		#if defined(_WIN32)
 			SetFileAttributesW(fullFileName, attributes);
+		#else
+			if (attributes & FILE_ATTRIBUTE_HIDDEN)
+				EACOPY_ASSERT(setFileHidden(fullFileName, true));
+			if (attributes & FILE_ATTRIBUTE_READONLY)
+				EACOPY_ASSERT(setFileWritable(fullFileName, false));
 		#endif
 		}
 
@@ -259,9 +272,8 @@ struct TestBase
 		#if defined(_WIN32)
 		return PathFileExistsW(fullFilePath) == TRUE;
 		#else
-		auto str = toString(fullFilePath);
-		std::replace(str.begin(), str.end(), '\\', '/');
-		return access(str.c_str(), F_OK) == 0;
+		FileInfo info;
+		return eacopy::getFileInfo(info, fullFilePath, ioStats) != 0;
 		#endif	
 	}
 
@@ -272,9 +284,8 @@ struct TestBase
 		#if defined(_WIN32)
 		return PathFileExistsW(str.c_str()) == TRUE;
 		#else
-		auto str2 = toString(str.c_str());
-		std::replace(str2.begin(), str2.end(), '\\', '/');
-		return access(str2.c_str(), F_OK) == 0;
+		FileInfo info;
+		return eacopy::getFileInfo(info, str.c_str(), ioStats) != 0;
 		#endif	
 	}
 
@@ -554,7 +565,7 @@ EACOPY_TEST(CopyFileToReadOnlyDest)
 
 EACOPY_TEST(CopyHiddenFile)
 {
-	createTestFile(L"Hidden.txt", 10, true, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+	createTestFile(HIDDEN_TEST_FILE, 10, true, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
 	
 	ClientSettings clientSettings(getDefaultClientSettings());
 
@@ -563,12 +574,12 @@ EACOPY_TEST(CopyHiddenFile)
 
 	EACOPY_ASSERT(client.process(clientLog, clientStats) == 0);
 	EACOPY_ASSERT(clientStats.copyCount == 1);
-	EACOPY_ASSERT(isSourceEqualDest(L"Hidden.txt"));
+	EACOPY_ASSERT(isSourceEqualDest(HIDDEN_TEST_FILE));
 }
 
 EACOPY_TEST(SkipCopyHiddenFile)
 {
-	createTestFile(L"Hidden.txt", 10, true, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+	createTestFile(HIDDEN_TEST_FILE, 10, true, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
 
 	ClientSettings clientSettings(getDefaultClientSettings());
 	clientSettings.excludeAttributes = FILE_ATTRIBUTE_HIDDEN;
@@ -578,12 +589,12 @@ EACOPY_TEST(SkipCopyHiddenFile)
 
 	EACOPY_ASSERT(client.process(clientLog, clientStats) == 0);
 	EACOPY_ASSERT(clientStats.copyCount == 0);
-	EACOPY_ASSERT(getTestFileExists(L"Hidden.txt") == false);
+	EACOPY_ASSERT(getTestFileExists(HIDDEN_TEST_FILE) == false);
 }
 
 EACOPY_TEST(OnlyCopyHiddenFile)
 {
-	createTestFile(L"Hidden.txt", 10, true, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+	createTestFile(HIDDEN_TEST_FILE, 10, true, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
 	createTestFile(L"Visible.txt", 10, true);
 
 	ClientSettings clientSettings(getDefaultClientSettings());
@@ -594,7 +605,7 @@ EACOPY_TEST(OnlyCopyHiddenFile)
 
 	EACOPY_ASSERT(client.process(clientLog, clientStats) == 0);
 	EACOPY_ASSERT(clientStats.copyCount == 1);
-	EACOPY_ASSERT(getTestFileExists(L"Hidden.txt") == true);
+	EACOPY_ASSERT(getTestFileExists(HIDDEN_TEST_FILE) == true);
 	EACOPY_ASSERT(getTestFileExists(L"Visible.txt") == false);
 }
 
@@ -1052,6 +1063,21 @@ EACOPY_TEST(CopyFileTargetDirectoryIsfile)
 }
 
 #if defined(_WIN32)
+bool createDirectorySymlink(const wchar_t* link, const wchar_t* target)
+{
+	return CreateSymbolicLinkW(link, target, SYMBOLIC_LINK_FLAG_DIRECTORY) != 0;
+}
+#else
+bool createDirectorySymlink(const wchar_t* link, const wchar_t* target)
+{
+	String linkStr = toString(link);
+	String targetStr = toString(target);
+	std::replace(linkStr.begin(), linkStr.end(), '\\', '/');
+	std::replace(targetStr.begin(), targetStr.end(), '\\', '/');
+	return symlink(targetStr.c_str(), linkStr.c_str()) == 0;
+}
+#endif
+
 EACOPY_TEST(CopyFileTargetHasSymlink)
 {
 	ensureDirectory((testSourceDir + L"Source\\RealDir").c_str());
@@ -1059,7 +1085,7 @@ EACOPY_TEST(CopyFileTargetHasSymlink)
 	createTestFile(L"Source\\RealDir\\Boo.txt", 10, true);
 
 	// Probably don't have privilege.. skip this test
-	if (!CreateSymbolicLinkW((testDestDir + L"Dest\\RealDir").c_str(), (testSourceDir + L"Source\\RealDir").c_str(), SYMBOLIC_LINK_FLAG_DIRECTORY))
+	if (!createDirectorySymlink((testDestDir + L"Dest\\RealDir").c_str(), (testSourceDir + L"Source\\RealDir").c_str()))
 		return;
 
 	ClientSettings clientSettings(getDefaultClientSettings());
@@ -1075,9 +1101,7 @@ EACOPY_TEST(CopyFileTargetHasSymlink)
 	EACOPY_ASSERT(getTestFileExists(L"Dest\\RealDir\\Boo.txt", false) == true);
 	EACOPY_ASSERT((getFileInfo(fi, (testDestDir + L"Dest\\RealDir").c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
 }
-#endif
 
-#if defined(_WIN32)
 EACOPY_TEST(CopyFileWithPurgeTargetHasSymlink)
 {
 	ensureDirectory((testSourceDir + L"Source").c_str());
@@ -1086,7 +1110,7 @@ EACOPY_TEST(CopyFileWithPurgeTargetHasSymlink)
 	createTestFile(L"RealDir\\Boo.txt", 10, true);
 
 	// Probably don't have privilege.. skip this test
-	if (!CreateSymbolicLinkW((testDestDir + L"Dest\\RealDir").c_str(), (testSourceDir + L"RealDir").c_str(), SYMBOLIC_LINK_FLAG_DIRECTORY))
+	if (!createDirectorySymlink((testDestDir + L"Dest\\RealDir").c_str(), (testSourceDir + L"RealDir").c_str()))
 		return;
 
 	ClientSettings clientSettings(getDefaultClientSettings());
@@ -1101,6 +1125,139 @@ EACOPY_TEST(CopyFileWithPurgeTargetHasSymlink)
 	EACOPY_ASSERT(getTestFileExists(L"RealDir\\Boo.txt", true) == true);
 	EACOPY_ASSERT(getTestFileExists(L"Dest\\RealDir", false) == false);
 	EACOPY_ASSERT((getFileInfo(fi, (testDestDir + L"Dest\\RealDir").c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+}
+
+EACOPY_TEST(FileHashIsMd5)
+{
+	// Hashes are compared between client and server so every platform must produce the exact same MD5
+	auto hashFile = [&](const char* data, u64 size) -> Hash
+	{
+		WString fileName = testSourceDir + L"HashMe.txt";
+		FileInfo fileInfo;
+		fileInfo.fileSize = size;
+		EACOPY_ASSERT(createFile(fileName.c_str(), fileInfo, data, ioStats, true));
+		CopyContext copyContext;
+		u64 hashTime = 0, hashCount = 0;
+		HashContext hashContext(hashTime, hashCount);
+		Hash hash;
+		EACOPY_ASSERT(getFileHash(hash, fileName.c_str(), copyContext, ioStats, hashContext, hashTime));
+		return hash;
+	};
+	auto toHex = [](const Hash& hash) -> String
+	{
+		const u8* bytes = (const u8*)&hash;
+		String res;
+		for (uint i = 0; i != 16; ++i)
+		{
+			res += "0123456789abcdef"[bytes[i] >> 4];
+			res += "0123456789abcdef"[bytes[i] & 15];
+		}
+		return res;
+	};
+
+	const char fox[] = "The quick brown fox jumps over the lazy dog";
+	EACOPY_ASSERT(toHex(hashFile("", 0)) == "d41d8cd98f00b204e9800998ecf8427e");
+	EACOPY_ASSERT(toHex(hashFile("abc", 3)) == "900150983cd24fb0d6963f7d28e17f72");
+	EACOPY_ASSERT(toHex(hashFile(fox, sizeof(fox) - 1)) == "9e107d9d372bb6826bd81d3542a419d6");
+
+	Vector<char> million(1000000, 'a');
+	EACOPY_ASSERT(toHex(hashFile(million.data(), million.size())) == "7707d6ae4e027c70eea2a935c2296f21");
+
+	// Bigger than the read buffer so the hash is fed in multiple chunks
+	Vector<char> big(CopyContextBufferSize + 12345);
+	for (size_t i = 0; i != big.size(); ++i)
+		big[i] = char(i * 7);
+	Hash bigHash = hashFile(big.data(), big.size());
+	EACOPY_ASSERT(isValid(bigHash));
+}
+
+EACOPY_TEST(CopyFileWithUnicodeName)
+{
+	const wchar_t* fileName = L"F\x00f6\x00f6 \x65e5\x672c \x00e9t\x00e9.txt";
+	createTestFile(fileName, 100);
+
+	ClientSettings clientSettings(getDefaultClientSettings());
+	Client client(clientSettings);
+	ClientStats clientStats;
+	EACOPY_ASSERT(client.process(clientLog, clientStats) == 0);
+	EACOPY_ASSERT(clientStats.copyCount == 1);
+	EACOPY_ASSERT(isSourceEqualDest(fileName));
+
+	// Second copy must detect that the file is unchanged
+	Client client2(clientSettings);
+	ClientStats clientStats2;
+	EACOPY_ASSERT(client2.process(clientLog, clientStats2) == 0);
+	EACOPY_ASSERT(clientStats2.skipCount == 1);
+}
+
+EACOPY_TEST(WildcardMatching)
+{
+	EACOPY_ASSERT(pathMatchSpec(L"Foo.txt", L"*.*"));
+	EACOPY_ASSERT(pathMatchSpec(L"Foo", L"*.*"));
+	EACOPY_ASSERT(pathMatchSpec(L"Foo.txt", L"*.txt"));
+	EACOPY_ASSERT(!pathMatchSpec(L"Foo.txt", L"*.tx"));
+	EACOPY_ASSERT(pathMatchSpec(L"Foo.txt", L"F?o.*"));
+	EACOPY_ASSERT(pathMatchSpec(L"Foo.txt", L"*.cpp;*.txt"));
+	EACOPY_ASSERT(pathMatchSpec(L"a\\b\\Foo.txt", L"*Foo.txt"));
+	EACOPY_ASSERT(!pathMatchSpec(L"Foo.txt", L"Bar*"));
+	EACOPY_ASSERT(pathMatchSpec(L"Foo.txt", L"*o*o*.t*t"));
+}
+
+#if !defined(_WIN32)
+EACOPY_TEST(CopyPreservesPermissions)
+{
+	createTestFile(L"script.sh", 10);
+	WString fullPath = testSourceDir + L"script.sh";
+	String nativePath = toString(fullPath.c_str());
+	std::replace(nativePath.begin(), nativePath.end(), '\\', '/');
+	EACOPY_ASSERT(chmod(nativePath.c_str(), 0751) == 0);
+
+	ClientSettings clientSettings(getDefaultClientSettings());
+	Client client(clientSettings);
+	EACOPY_ASSERT(client.process(clientLog) == 0);
+	EACOPY_ASSERT(isSourceEqualDest(L"script.sh"));
+
+	String nativeDest = toString((testDestDir + L"script.sh").c_str());
+	std::replace(nativeDest.begin(), nativeDest.end(), '\\', '/');
+	struct stat st;
+	EACOPY_ASSERT(stat(nativeDest.c_str(), &st) == 0);
+	EACOPY_ASSERT((st.st_mode & 07777) == 0751);
+}
+
+EACOPY_TEST(PurgeKeepsTargetOfSymlinkedDirectory)
+{
+	// Purging a symlinked directory in destination must remove the link and never the files it points to
+	ensureDirectory((testSourceDir + L"Keep").c_str());
+	createTestFile(L"Keep\\Important.txt", 10);
+	ensureDirectory((testDestDir + L"Dest").c_str());
+	EACOPY_ASSERT(createDirectorySymlink((testDestDir + L"Dest\\Link").c_str(), (testSourceDir + L"Keep").c_str()));
+
+	ClientSettings clientSettings(getDefaultClientSettings());
+	clientSettings.sourceDirectory = testSourceDir + L"Keep\\";
+	clientSettings.destDirectory = testDestDir + L"Dest\\";
+	clientSettings.purgeDestination = true;
+	clientSettings.copySubdirDepth = 100;
+	Client client(clientSettings);
+	EACOPY_ASSERT(client.process(clientLog) == 0);
+	EACOPY_ASSERT(getTestFileExists(L"Keep\\Important.txt", true));
+	EACOPY_ASSERT(!getTestFileExists(L"Dest\\Link", false));
+	EACOPY_ASSERT(getTestFileExists(L"Dest\\Important.txt", false));
+}
+#endif
+
+#if defined(__linux__)
+EACOPY_TEST(CopyFilesDifferingOnlyInCase)
+{
+	createTestFile(L"foo.txt", 10);
+	createTestFile(L"FOO.txt", 20);
+
+	ClientSettings clientSettings(getDefaultClientSettings());
+	Client client(clientSettings);
+	ClientStats clientStats;
+	EACOPY_ASSERT(client.process(clientLog, clientStats) == 0);
+	EACOPY_ASSERT(clientStats.copyCount == 2);
+	EACOPY_ASSERT(isSourceEqualDest(L"foo.txt"));
+	EACOPY_ASSERT(isSourceEqualDest(L"FOO.txt"));
 }
 #endif
 
@@ -1875,7 +2032,7 @@ EACOPY_TEST_LOOP(ServerCopyMediumFileDelta, 3)
 }
 #endif
 
-#if defined(EACOPY_ALLOW_DELTA_COPY)
+#if defined(EACOPY_ALLOW_DELTA_COPY) && defined(_WIN32)
 EACOPY_TEST(ServerCopyDeltaSmallFileDestIsLocal)
 {
 	std::swap(testSourceDir, testDestDir);
@@ -2342,7 +2499,11 @@ EACOPY_TEST(ServerTestSecurityFileMultiThreadedClient)
 void printHelp()
 {
 	logInfoLinef(L"-------------------------------------------------------------------------------");
+	#if defined(_WIN32)
 	logInfoLinef(L"  EACopyTest (Client v%ls Server v%ls) (c) Electronic Arts.  All Rights Reserved.", getClientVersionString().c_str(), getServerVersionString().c_str());
+	#else
+	logInfoLinef(L"  EACopyTest (Client v%ls) (c) Electronic Arts.  All Rights Reserved.", getClientVersionString().c_str());
+	#endif
 	logInfoLinef(L"-------------------------------------------------------------------------------");
 	logInfoLinef();
 	logInfoLinef(L"             Usage :: EACopyTest source destination");
@@ -2365,13 +2526,14 @@ int wmain(int argc, wchar_t* argv[])
 int main(int argc, char* argv_[])
 {
 	using namespace eacopy;
-	wchar_t* argv[64];
-	WString temp[64];
+	Vector<WString> argStrings(argc);
+	Vector<wchar_t*> argPointers(argc + 1);
 	for (int i=0; i!=argc; ++i)
 	{
-		temp[i] = WString(argv_[i], argv_[i] + strlen(argv_[i]));
-		argv[i] = const_cast<wchar_t*>(temp[i].c_str());
+		argStrings[i] = toWString(argv_[i]);
+		argPointers[i] = const_cast<wchar_t*>(argStrings[i].c_str());
 	}
+	wchar_t** argv = argPointers.data();
 #endif
 
 	// If source and dest are not hardcoded we use command line
@@ -2396,10 +2558,20 @@ int main(int argc, char* argv_[])
 	else
 	{
 #if !defined(_WIN32)
-		const char* home = getenv("HOME");
-		WString whome(home, home + strlen(home));
-		g_testSourceDir = whome + L"/" + g_testSourceDir;
-		g_testDestDir = whome + L"/" + g_testDestDir;
+		if (argc == 3)
+		{
+			g_testSourceDir = argv[1];
+			g_testDestDir = argv[2];
+		}
+		else
+		{
+			const char* tmp = getenv("TMPDIR");
+			WString wtmp = toWString(tmp && *tmp ? tmp : "/tmp");
+			while (wtmp.size() > 1 && wtmp.back() == L'/')
+				wtmp.pop_back();
+			g_testSourceDir = wtmp + L"/" + g_testSourceDir;
+			g_testDestDir = wtmp + L"/" + g_testDestDir;
+		}
 		std::replace(g_testSourceDir.begin(), g_testSourceDir.end(), '/', '\\');
 		std::replace(g_testDestDir.begin(), g_testDestDir.end(), '/', '\\');
 #endif
@@ -2411,7 +2583,7 @@ int main(int argc, char* argv_[])
 
 	logInfoLinef();
 	logInfoLinef(L"  Tests finished. (%u succeeded and %u skipped)", TestBase::s_successCount, TestBase::s_skipCount);
-
+	logFlush();
 
 	return 0;
 }

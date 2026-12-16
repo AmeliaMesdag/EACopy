@@ -86,6 +86,26 @@ rem @call cmake .. -G "Visual Studio 16 2019" -A x64 -DEACOPY_BUILD_TESTS:BOOL=O
 
 ```
 
+### macOS and Linux
+
+The EACopy client builds and runs on macOS and Linux (EACopyService remains Windows only):
+
+```
+git submodule update --init
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DEACOPY_BUILD_TESTS=ON
+cmake --build build
+build/test/EACopyTest        # runs the tests in $TMPDIR/EACopyTest (or pass source and destination dirs)
+build/EACopy src dst -MIR -MT:8
+```
+
+Differences from Windows:
+* Options are written with `-` (`-MIR`, `-XF *.tmp`). The `/` form also works when the argument exactly matches an option, anything else starting with `/` is a path. Quote wildcards so the shell doesn't expand them.
+* Copying to/from EACopyService (`-SERVER`, `-STATS`, delta and compressed copies) is not supported, the network protocol sends UTF-16 strings and wchar_t is 32 bits on these platforms.
+* Attributes: `R` means the owner has no write permission and `H` means the name starts with `.` (or the hidden flag on macOS). Permission bits and modification time (100ns precision) are copied.
+* Paths are compared case-insensitively on macOS (matching the default file system) and case-sensitively on Linux.
+* Symlinked directories at the destination are treated like reparse points on Windows: they are replaced or removed, never followed when purging. Fifos, sockets and devices are skipped.
+* `/SYSTEMCOPY` and unbuffered I/O (`/J`) have no effect, a read/write loop is always used.
+
 #CI System
 Travis CI for EACopy: https://travis-ci.org/github/electronicarts/EACopy
 

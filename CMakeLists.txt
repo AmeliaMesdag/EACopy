@@ -1,7 +1,7 @@
 #-------------------------------------------------------------------------------------------
 # Copyright (C) Electronic Arts Inc.  All rights reserved.
 #-------------------------------------------------------------------------------------------
-cmake_minimum_required(VERSION 3.1)
+cmake_minimum_required(VERSION 3.5)
 project(EACopy CXX)
 
 # NOTE: Only used in multi-configuration environments
@@ -21,6 +21,11 @@ if (UNIX)
 endif (UNIX)
 
 
+# The submodules ask for very old CMake versions which CMake 4 refuses unless a policy minimum is given
+if (NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+	set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif()
+
 #-------------------------------------------------------------------------------------------
 # Zstd
 #-------------------------------------------------------------------------------------------
@@ -34,21 +39,15 @@ if (WIN32)
 endif(WIN32)
 
 #-------------------------------------------------------------------------------------------
-# lzma
+# lzma and xdelta (only used for delta copies to/from EACopyService, which is Windows only)
 #-------------------------------------------------------------------------------------------
-add_subdirectory(external/lzma)
 if (WIN32)
+	add_subdirectory(external/lzma)
 	target_compile_options(lzma PUBLIC "$<$<CONFIG:RELEASE>:/Oi>")
-endif(WIN32)
 
-#-------------------------------------------------------------------------------------------
-# xdelta
-#-------------------------------------------------------------------------------------------
-
-add_compile_definitions(SIZEOF_SIZE_T=8 SIZEOF_UNSIGNED_LONG_LONG=8 _WIN32=1 XD3_USE_LARGEFILE64=1 SECONDARY_DJW=1 SECONDARY_LZMA=1 SECONDARY_FGK=1 XD3_WIN32=1 LZMA_API_STATIC)
-add_subdirectory(external/xdelta)
-target_include_directories(xdelta PRIVATE external/lzma/liblzma/api)
-if (WIN32)
+	add_compile_definitions(SIZEOF_SIZE_T=8 SIZEOF_UNSIGNED_LONG_LONG=8 _WIN32=1 XD3_USE_LARGEFILE64=1 SECONDARY_DJW=1 SECONDARY_LZMA=1 SECONDARY_FGK=1 XD3_WIN32=1 LZMA_API_STATIC)
+	add_subdirectory(external/xdelta)
+	target_include_directories(xdelta PRIVATE external/lzma/liblzma/api)
 	target_compile_options(xdelta PUBLIC "$<$<CONFIG:RELEASE>:/Oi>")
 endif(WIN32)
 
@@ -56,24 +55,31 @@ endif(WIN32)
 # Library definitions
 #-------------------------------------------------------------------------------------------
 
-set(EACOPY_EXTERNAL_LIBS libzstd_static xdelta lzma)
+if (WIN32)
+	set(EACOPY_EXTERNAL_LIBS libzstd_static xdelta lzma)
+else()
+	set(EACOPY_EXTERNAL_LIBS libzstd_static)
+endif(WIN32)
 
 set(EACOPY_SHARED_FILES
 	${CMAKE_CURRENT_SOURCE_DIR}/include/EACopyNetwork.h
 	${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyNetwork.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/include/EACopyShared.h
-	${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyShared.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/source/Addition.manifest)
+	${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyShared.cpp)
 
+if (WIN32)
+	set(EACOPY_SHARED_FILES
+		${EACOPY_SHARED_FILES}
+		${CMAKE_CURRENT_SOURCE_DIR}/source/Addition.manifest)
 
-
-add_definitions(-DEACOPY_ALLOW_DELTA_COPY)
-set(EACOPY_SHARED_FILES
-	${EACOPY_SHARED_FILES}
-	${CMAKE_CURRENT_SOURCE_DIR}/include/EACopyDelta.h
-	${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyDelta.cpp
-	${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyDeltaZstd.h
-	${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyDeltaXDelta.h)
+	add_definitions(-DEACOPY_ALLOW_DELTA_COPY)
+	set(EACOPY_SHARED_FILES
+		${EACOPY_SHARED_FILES}
+		${CMAKE_CURRENT_SOURCE_DIR}/include/EACopyDelta.h
+		${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyDelta.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyDeltaZstd.h
+		${CMAKE_CURRENT_SOURCE_DIR}/source/EACopyDeltaXDelta.h)
+endif(WIN32)
 
 add_executable(EACopy
 	source/EACopy.cpp

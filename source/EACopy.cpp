@@ -2,7 +2,11 @@
 
 #include "EACopyClient.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace eacopy
 {
@@ -10,6 +14,63 @@ namespace eacopy
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline int wtoi(const wchar_t *str) { return (int)wcstol(str, 0, 10); }
+
+#if !defined(_WIN32)
+// On macOS/Linux '/' starts an absolute path, so options are given with '-' instead (-MIR, -MT:8, -XF *.tmp).
+// The windows style '/' prefix still works as long as the argument exactly matches an option (/MIR, /MT:8), anything
+// else starting with '/' is treated as a path.
+bool isKnownOption(const wchar_t* arg)
+{
+	static const wchar_t* flagOptions[] = { L"S", L"E", L"J", L"NJ", L"PURGE", L"MIR", L"KSY", L"F", L"I", L"IX", L"MT", L"NOSERVER", L"SERVER",
+		L"SERVERADDR", L"C", L"DC", L"XF", L"XC", L"XD", L"OF", L"LINK", L"LINKDB", L"LINKBYNAME", L"OFFLOAD", L"SYSTEMCOPY", L"NODCOPY", L"LOGMIN",
+		L"VERBOSE", L"NJH", L"NJS", L"NP" };
+	static const wchar_t* valueOptions[] = { L"LEV", L"I", L"MT", L"SERVERPORT", L"C", L"DC", L"XA", L"IA", L"LINKMIN", L"DCOPY", L"R", L"W", L"LOG" };
+
+	if (*arg != L'/')
+		return false;
+	++arg;
+	for (const wchar_t* option : flagOptions)
+		if (equalsIgnoreCase(arg, option))
+			return true;
+	for (const wchar_t* option : valueOptions)
+	{
+		size_t len = wcslen(option);
+		if (_wcsnicmp(arg, option, len) == 0 && arg[len] == L':')
+			return true;
+	}
+	return false;
+}
+
+// Turns command line arguments in to the windows style the parser understands. Options get a '/' prefix and
+// all other arguments get their slashes converted to backslashes (which is what all internal paths use)
+void normalizePosixArgument(WString& arg)
+{
+	if (arg.size() > 1 && arg[0] == L'-')
+	{
+		arg[0] = L'/';
+		return;
+	}
+	if (isKnownOption(arg.c_str()))
+		return;
+	convertSlashToBackslash(const_cast<wchar_t*>(arg.data()), arg.size());
+}
+
+WString makeAbsolutePath(const WString& path)
+{
+	if (path.empty() || isAbsolutePath(path.c_str()))
+		return path;
+	char cwd[4096];
+	if (!getcwd(cwd, sizeof(cwd)))
+		return path;
+	WString res = toWString(cwd);
+	convertSlashToBackslash(const_cast<wchar_t*>(res.data()), res.size());
+	if (res.back() != L'\\')
+		res += L'\\';
+	if (path.size() >= 2 && path[0] == L'.' && path[1] == L'\\')
+		return res + (path.c_str() + 2);
+	return res + path;
+}
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -22,9 +83,21 @@ void printHelp()
 	logInfoLinef();
 	logInfoLinef(L"             Usage :: EACopy source destination [file [file]...] [options]");
 	logInfoLinef();
+	#if defined(_WIN32)
 	logInfoLinef(L"            source :: Source Directory (drive:\\path or \\\\server\\share\\path).");
 	logInfoLinef(L"       destination :: Destination Dir  (drive:\\path or \\\\server\\share\\path).");
 	logInfoLinef(L"              file :: File(s) to copy  (names/wildcards: default is \"*.*\").");
+	#else
+	logInfoLinef(L"            source :: Source Directory (/path or relative path).");
+	logInfoLinef(L"       destination :: Destination Dir  (/path or relative path).");
+	logInfoLinef(L"              file :: File(s) to copy  (names/wildcards: default is \"*.*\"). Quote wildcards");
+	logInfoLinef(L"                      so the shell doesn't expand them.");
+	logInfoLinef();
+	logInfoLinef(L"           options :: Written with '-' (-MIR, -MT:8). The '/' form below also works when");
+	logInfoLinef(L"                      it can't be mistaken for a path. Server options are Windows only.");
+	logInfoLinef(L"                      Attributes: R = no write permission for owner, H = name starts");
+	logInfoLinef(L"                      with '.' (or the hidden flag on macOS). Other attributes never match.");
+	#endif
 	logInfoLinef();
 	logInfoLinef(L"::");
 	logInfoLinef(L":: Copy options :");
@@ -135,6 +208,11 @@ bool readSettings(Settings& outSettings, int argc, wchar_t* argv[])
 	while (argIndex < argc)
 	{
 		wchar_t* arg = argv[argIndex++];
+		#if !defined(_WIN32)
+		WString normalizedArg = arg;
+		normalizePosixArgument(normalizedArg);
+		arg = const_cast<wchar_t*>(normalizedArg.c_str());
+		#endif
 
 		if (*arg == '/')
 			activeCommand = L"";
@@ -298,7 +376,7 @@ bool readSettings(Settings& outSettings, int argc, wchar_t* argv[])
 		}
 		else if (startsWithIgnoreCase(arg, L"/LINKMIN:"))
 		{
-			outSettings.useLinksThreshold = _wtoi(arg + 9);
+			outSettings.useLinksThreshold = wtoi(arg + 9);
 		}
 		else if (equalsIgnoreCase(arg, L"/LINKBYNAME"))
 		{
@@ -442,6 +520,13 @@ bool readSettings(Settings& outSettings, int argc, wchar_t* argv[])
 		}
 	}
 
+	#if !defined(_WIN32)
+	outSettings.sourceDirectory = makeAbsolutePath(outSettings.sourceDirectory);
+	outSettings.destDirectory = makeAbsolutePath(outSettings.destDirectory);
+	for (WString& dir : outSettings.additionalLinkDirectories)
+		dir = makeAbsolutePath(dir);
+	#endif
+
 	{
 		WString temp;
 		outSettings.sourceDirectory = optimizeUncPath(outSettings.sourceDirectory.c_str(), temp, outSettings.useServer != UseServer_Required);
@@ -470,24 +555,25 @@ int wmain(int argc, wchar_t* argv[])
 int main(int argc, char* argv_[])
 {
 	using namespace eacopy;
-	wchar_t* argv[64];
-	WString temp[64];
+	Vector<WString> argStrings(argc);
+	Vector<wchar_t*> argPointers(argc + 1);
 	for (int i=0; i!=argc; ++i)
 	{
-		temp[i] = WString(argv_[i], argv_[i] + strlen(argv_[i]));
-		argv[i] = const_cast<wchar_t*>(temp[i].c_str());
+		argStrings[i] = toWString(argv_[i]);
+		argPointers[i] = const_cast<wchar_t*>(argStrings[i].c_str());
 	}
+	wchar_t** argv = argPointers.data();
 #endif
 
 	u64 startTime = getTime();
 
-	if (argc <= 2 || equalsIgnoreCase(argv[1], L"/?"))
+	if (argc <= 2 || equalsIgnoreCase(argv[1], L"/?") || equalsIgnoreCase(argv[1], L"-?") || equalsIgnoreCase(argv[1], L"--help"))
 	{
 		printHelp();
 		return 0;
 	}
 
-	if (argc == 3 && equalsIgnoreCase(argv[1], L"/STATS"))
+	if (argc == 3 && (equalsIgnoreCase(argv[1], L"/STATS") || equalsIgnoreCase(argv[1], L"-STATS")))
 	{
 		Settings settings;
 		WString temp;
@@ -531,7 +617,12 @@ int main(int argc, char* argv_[])
 		bool foundFirstOption = false;
 		for (int i = 0; i != argc; ++i)
 		{
-			if (!foundFirstOption && *argv[i] != '/')
+			#if defined(_WIN32)
+			bool isOption = *argv[i] == '/';
+			#else
+			bool isOption = (argv[i][0] == '-' && argv[i][1]) || isKnownOption(argv[i]);
+			#endif
+			if (!foundFirstOption && !isOption)
 				continue;
 			foundFirstOption = true;
 			options.append(L" ");
